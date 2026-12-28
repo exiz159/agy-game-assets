@@ -1,0 +1,43 @@
+{
+  "name": "agy-game-assets",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/exiz159/agy-game-assets#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/exiz159/agy-game-assets.git"
+  },
+  "description": "游戏素材库 (Game Asset Vault) — 简约透明渐变质感的 Antigravity 本地游戏素材与参考工作台插件，支持像素序列帧、2D立绘/场景/物品、Live2D、3D模型旋转预览、特效实时运行、音效试听与一键设为AI参考。",
+  "scripts": {
+    "dev:ui": "vite",
+    "build:ui": "vite build",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "pnpm run build:ui && pnpm run build:server",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/smoke-test.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.175.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.175.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

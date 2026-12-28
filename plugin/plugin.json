@@ -1,0 +1,18 @@
+{
+  "name": "game-assets",
+  "displayName": "游戏素材库",
+  "version": "1.0.0",
+  "description": "本地游戏素材库与直观预览工作台：支持像素序列帧播放、2D立绘/场景/物品与ComfyUI参数提取、Live2D、3D模型旋转预览（含Blender后台导出）、特效实时运行、音效试听与一键设为AI参考。",
+  "author": {
+    "name": "exiz159",
+    "url": "https://github.com/exiz159"
+  },
+  "homepage": "https://github.com/exiz159/agy-game-assets",
+  "repository": "https://github.com/exiz159/agy-game-assets",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开游戏素材库，让我浏览或导入新素材",
+    "把刚才做好的这个素材收进游戏素材库，并顺手写清楚制作说明和标签",
+    "搜一下我游戏素材库里有没有合适的像素特效或音效"
+  ]
+}
