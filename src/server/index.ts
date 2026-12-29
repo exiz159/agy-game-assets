@@ -97,7 +97,7 @@ const previewHttp = new LocalPreviewServer(vault);
 
 const server = new McpServer({
   name: 'game-assets',
-  version: '1.1.0',
+  version: '1.2.0',
 });
 
 // --- UI Resources ---
@@ -390,10 +390,72 @@ server.registerTool(
         sprite: spritePatch,
       },
     });
+    const previewHints = vault.diagnosePreviewHealth(created);
+    const hintSuffix =
+      previewHints.length > 0 ? `\n\n预览体检建议：\n${previewHints.map((h) => `- ${h}`).join('\n')}` : '';
     return makeResult(
-      { asset: created },
-      `已收入素材库：[${created.id}] ${created.name}（${getCategoryLabel(created.category)}），保存在 ${created.folderPath}。`,
+      { asset: created, previewHints },
+      `已收入素材库：[${created.id}] ${created.name}（${getCategoryLabel(created.category)}），保存在 ${created.folderPath}。${hintSuffix}`,
     );
+  },
+);
+
+server.registerTool(
+  'manage_collection',
+  {
+    title: '管理素材合集',
+    description:
+      '创建、重命名、删除合集（删除合集仅移除标签，不删素材文件），或将素材加入、移出、移动到指定合集。',
+    inputSchema: {
+      action: z
+        .enum(['create', 'rename', 'delete', 'add_assets', 'remove_assets', 'move_assets'])
+        .describe('操作类型：create/rename/delete 管理合集本身；add_assets/remove_assets/move_assets 整理素材归属。'),
+      name: z.string().describe('目标合集名称（rename 时为原合集名，move_assets 时为目标合集名）。'),
+      new_name: z.string().optional().describe('rename 时的合集新名称。'),
+      from_collection: z
+        .string()
+        .optional()
+        .describe('move_assets 时的原合集名（省略或 "*" 表示替换该素材全部原有合集为 name）。'),
+      asset_ids: z.array(z.string()).optional().describe('要操作的素材 ID 列表。'),
+    },
+  },
+  async (args) => {
+    if (args.action === 'create') {
+      const res = vault.createCollection(args.name);
+      return makeResult(res, `已创建合集「${res.name}」。`);
+    }
+    if (args.action === 'rename') {
+      if (!args.new_name?.trim()) throw new Error('请提供 new_name 作为新合集名称');
+      const res = vault.renameCollection(args.name, args.new_name);
+      return makeResult(
+        res,
+        res.merged
+          ? `已将合集「${res.oldName}」合并重命名为「${res.newName}」（同步更新 ${res.updatedAssets} 项素材）。`
+          : `已将合集「${res.oldName}」重命名为「${res.newName}」（同步更新 ${res.updatedAssets} 项素材）。`,
+      );
+    }
+    if (args.action === 'delete') {
+      const res = vault.deleteCollection(args.name);
+      return makeResult(
+        res,
+        `已删除合集「${res.deletedName}」（已从 ${res.updatedAssets} 项素材移除该合集标签，未删除任何素材文件）。`,
+      );
+    }
+    const ids = args.asset_ids || [];
+    if (ids.length === 0) throw new Error('请提供至少一个 asset_ids');
+    if (args.action === 'add_assets') {
+      const updatedCount = vault.batchUpdateAssets(ids, { addCollection: args.name });
+      return makeResult({ updatedCount }, `已将 ${updatedCount} 项素材加入合集「${args.name}」。`);
+    }
+    if (args.action === 'remove_assets') {
+      const updatedCount = vault.batchUpdateAssets(ids, { removeCollection: args.name });
+      return makeResult({ updatedCount }, `已将 ${updatedCount} 项素材从合集「${args.name}」移出。`);
+    }
+    const updatedCount = vault.batchUpdateAssets(ids, {
+      moveFromCollection: args.from_collection || '*',
+      moveToCollection: args.name,
+    });
+    return makeResult({ updatedCount }, `已将 ${updatedCount} 项素材移动到合集「${args.name}」。`);
   },
 );
 
@@ -523,14 +585,44 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_manage_collection',
+  {
+    title: 'Manage Vault Collections',
+    description: 'App-only: create, rename (with merge), or safely delete a collection across all assets.',
+    inputSchema: {
+      action: z.enum(['create', 'rename', 'delete']),
+      name: z.string(),
+      newName: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    let detail: Record<string, unknown>;
+    if (args.action === 'create') {
+      detail = vault.createCollection(args.name);
+    } else if (args.action === 'rename') {
+      if (!args.newName?.trim()) throw new Error('请输入新合集名称');
+      detail = vault.renameCollection(args.name, args.newName);
+    } else {
+      detail = vault.deleteCollection(args.name);
+    }
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    return makeResult({ ...detail, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
   'app_batch_update_assets',
   {
     title: 'Batch Organize Selected Assets',
-    description: 'App-only: batch assign collections, category, or tags to multiple assets at once.',
+    description: 'App-only: batch assign, move, or remove collections, category, or tags for multiple assets at once.',
     inputSchema: {
       ids: z.array(z.string()).min(1),
       addCollection: z.string().optional(),
       removeCollection: z.string().optional(),
+      moveFromCollection: z.string().optional(),
+      moveToCollection: z.string().optional(),
+      clearCollections: z.boolean().optional(),
       category: CATEGORY_ENUM.optional(),
       addUsageTag: z.string().optional(),
       addStyleTag: z.string().optional(),
@@ -541,6 +633,9 @@ server.registerTool(
     const updatedCount = vault.batchUpdateAssets(args.ids, {
       addCollection: args.addCollection,
       removeCollection: args.removeCollection,
+      moveFromCollection: args.moveFromCollection,
+      moveToCollection: args.moveToCollection,
+      clearCollections: args.clearCollections,
       category: args.category,
       addUsageTag: args.addUsageTag,
       addStyleTag: args.addStyleTag,
@@ -605,6 +700,7 @@ server.registerTool(
     inputSchema: {
       name: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
+      collections: z.array(z.string()).optional(),
       sourceTool: z.string().optional(),
       notes: z.string().optional(),
       files: z.array(
@@ -622,6 +718,7 @@ server.registerTool(
       files: args.files,
       meta: {
         category: args.category,
+        collections: args.collections,
         sourceTool: args.sourceTool,
         notes: args.notes,
       },
@@ -640,6 +737,7 @@ server.registerTool(
       paths: z.array(z.string()).min(1),
       name: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
+      collections: z.array(z.string()).optional(),
       sourceTool: z.string().optional(),
       notes: z.string().optional(),
     },
@@ -651,6 +749,7 @@ server.registerTool(
       name: args.name,
       meta: {
         category: args.category,
+        collections: args.collections,
         sourceTool: args.sourceTool,
         notes: args.notes,
       },
@@ -669,6 +768,11 @@ server.registerTool(
       kind: z.enum(['files', 'folder']),
       autoImport: z.boolean().optional(),
       title: z.string().optional(),
+      name: z.string().optional(),
+      category: CATEGORY_ENUM.optional(),
+      collections: z.array(z.string()).optional(),
+      sourceTool: z.string().optional(),
+      notes: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -678,7 +782,16 @@ server.registerTool(
       return makeResult({ cancelled: true, paths: [] }, 'cancelled');
     }
     if (args.autoImport !== false) {
-      const asset = vault.importLocalPaths({ paths: picked });
+      const asset = vault.importLocalPaths({
+        paths: picked,
+        name: args.name,
+        meta: {
+          category: args.category,
+          collections: args.collections,
+          sourceTool: args.sourceTool,
+          notes: args.notes,
+        },
+      });
       const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
       return makeResult({ cancelled: false, paths: picked, asset, bootstrap }, 'imported');
     }

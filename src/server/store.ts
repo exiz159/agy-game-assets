@@ -165,6 +165,25 @@ export class SettingsStore {
     return this.getSettings();
   }
 
+  renameCustomTag(group: keyof CustomTaxonomy, oldTag: string, newTag: string): VaultSettings {
+    const oldClean = oldTag.trim();
+    const newClean = newTag.trim();
+    if (!oldClean || !newClean || oldClean === newClean) return this.getSettings();
+    const list = this.settings.customTaxonomy[group];
+    const replaced: string[] = [];
+    let found = false;
+    for (const item of list) {
+      const target = item === oldClean ? ((found = true), newClean) : item;
+      if (!replaced.includes(target)) replaced.push(target);
+    }
+    if (!found && !replaced.includes(newClean)) {
+      replaced.push(newClean);
+    }
+    this.settings.customTaxonomy[group] = replaced;
+    this.persist();
+    return this.getSettings();
+  }
+
   removeCustomTag(group: keyof CustomTaxonomy, tag: string): VaultSettings {
     const clean = tag.trim();
     this.settings.customTaxonomy[group] = this.settings.customTaxonomy[group].filter((t) => t !== clean);

@@ -92,17 +92,27 @@ export function classifyFileRole(
   const norm = relPath.replace(/\\/g, '/').toLowerCase();
   const base = path.basename(norm);
 
+  if (norm.startsWith('scripts/') || norm.startsWith('src/') || norm.startsWith('runtime/')) {
+    return 'source';
+  }
+  if (base === 'rig.json' || base === 'pack.json' || base.endsWith('.model3.json')) {
+    return 'engine';
+  }
   if (SHADER_AND_ENGINE_EXTS.has(ext) || kind === 'blend' || kind === 'live2d') {
     return 'engine';
   }
   if (kind === 'code') {
     return 'source';
   }
-  if (kind === 'image' && (ENGINE_TEX_RE.test(norm) || norm.startsWith('masks/') || norm.startsWith('textures/masks/'))) {
+  if (
+    kind === 'image' &&
+    (ENGINE_TEX_RE.test(norm) ||
+      norm.startsWith('masks/') ||
+      norm.startsWith('textures/masks/') ||
+      norm.startsWith('parts/') ||
+      norm.startsWith('live2d/'))
+  ) {
     return 'engine';
-  }
-  if (norm.startsWith('scripts/') || norm.startsWith('src/')) {
-    return 'source';
   }
   if (norm.startsWith('shaders/') || base.endsWith('.import')) {
     return 'engine';
@@ -248,6 +258,37 @@ function collectFilesRecursive(
   return { files: out, comfyPromptDetected, detectedComfy };
 }
 
+function pickBestPreviewImage(pool: AssetFileInfo[]): string {
+  const images = pool.filter((f) => f.kind === 'image');
+  if (images.length === 0) return '';
+
+  const explicitCover = images.find((f) => /(^|[_-])(preview|cover|thumb|封面|showcase)([_.-]|$)/i.test(f.name));
+  if (explicitCover) return explicitCover.relPath;
+
+  const gif = images.find((f) => f.ext === '.gif');
+  if (gif) return gif.relPath;
+
+  // Score candidate images so well-proportioned readable images win over ultra-wide strips or 16x16 raw icons
+  const scored = images.map((f) => {
+    let score = 0;
+    const w = f.width || 0;
+    const h = f.height || 0;
+    if (w > 0 && h > 0) {
+      const ratio = w / h;
+      const maxDim = Math.max(w, h);
+      if (ratio >= 0.35 && ratio <= 3.0) score += 30;
+      else if (ratio > 4.0 || ratio < 0.25) score -= 25;
+      if (maxDim >= 192) score += 20;
+      else if (maxDim >= 64) score += 8;
+      else score -= 12;
+    }
+    if (SHEET_HINT_RE.test(f.name)) score -= 10;
+    return { f, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0]?.f.relPath || images[0].relPath;
+}
+
 function pickBestFiles(
   files: AssetFileInfo[],
   meta: AssetMetaDisk,
@@ -269,10 +310,8 @@ function pickBestFiles(
   const previewFile =
     (meta.previewFile && relSet.has(meta.previewFile) && meta.previewFile) ||
     pool.find((f) => f.kind === 'video')?.relPath ||
-    pool.find((f) => f.kind === 'image' && /preview|cover|thumb|封面/i.test(f.name))?.relPath ||
-    pool.find((f) => f.kind === 'image' && f.ext === '.gif')?.relPath ||
-    pool.find((f) => f.kind === 'image')?.relPath ||
-    files.find((f) => f.kind === 'image')?.relPath ||
+    pickBestPreviewImage(pool) ||
+    pickBestPreviewImage(files) ||
     '';
 
   const primaryFile =
@@ -408,8 +447,11 @@ function inferDefaults(
   const pngDims = firstPng && firstPng.width && firstPng.height ? { width: firstPng.width, height: firstPng.height } : null;
 
   let category: AssetCategory = existingMeta.category || 'other';
+  const looksBananaLive2d =
+    files.some((f) => f.name.toLowerCase() === 'rig.json') &&
+    files.some((f) => f.relPath.toLowerCase().startsWith('parts/'));
   if (!existingMeta.category) {
-    if (hasKind('live2d') || /live2d|spine|skeleton2d/i.test(lowerAll)) {
+    if (hasKind('live2d') || looksBananaLive2d || /live2d|spine|skeleton2d/i.test(lowerAll)) {
       category = 'live2d';
     } else if (hasKind('model3d') || hasKind('blend')) {
       category = 'model3d';
@@ -440,7 +482,7 @@ function inferDefaults(
   if (!sourceTool) {
     if (detectedComfy) sourceTool = 'ComfyUI';
     else if (hasKind('blend')) sourceTool = 'Blender';
-    else if (hasKind('live2d')) sourceTool = 'Live2D';
+    else if (hasKind('live2d') || looksBananaLive2d) sourceTool = 'Live2D';
     else if (files.some((f) => f.ext === '.aseprite' || f.ext === '.ase')) sourceTool = 'Aseprite';
     else if (files.some((f) => ['.gd', '.tscn', '.tres', '.gdshader'].includes(f.ext))) sourceTool = 'Godot';
     else if (hasKind('html') || hasKind('code')) sourceTool = '程序代码';
@@ -816,9 +858,89 @@ export class AssetVault {
     };
 
     this.writeMetaDisk(metaPath, next);
+    if (next.collections && next.collections.length > 0) {
+      for (const c of next.collections) this.store.addCustomTag('collections', c);
+    }
     const refreshed = this.scan().find((a) => a.id === id);
     if (!refreshed) throw new Error('更新后未能重新读取素材');
     return refreshed;
+  }
+
+  private writeAssetCollectionsPreserveTime(item: AssetItem, nextCollections: string[]): void {
+    const metaPath = this.getMetaPathForItem(item);
+    const existing = this.readMetaDisk(metaPath);
+    const cleanCols = Array.from(new Set(nextCollections.map((c) => c.trim()).filter(Boolean)));
+    const next: AssetMetaDisk = {
+      ...existing,
+      name: existing.name || item.name,
+      category: existing.category || item.category,
+      collections: cleanCols,
+      createdAt: existing.createdAt || item.createdAt || new Date().toISOString(),
+      updatedAt: existing.updatedAt || item.updatedAt || new Date().toISOString(),
+    };
+    this.writeMetaDisk(metaPath, next);
+  }
+
+  createCollection(name: string): { name: string } {
+    const clean = name.trim();
+    if (!clean) throw new Error('合集名称不能为空');
+    this.store.addCustomTag('collections', clean);
+    return { name: clean };
+  }
+
+  renameCollection(oldName: string, newName: string): {
+    oldName: string;
+    newName: string;
+    updatedAssets: number;
+    merged: boolean;
+  } {
+    const oldClean = oldName.trim();
+    const newClean = newName.trim();
+    if (!oldClean || !newClean) throw new Error('合集名称不能为空');
+    if (oldClean === newClean) {
+      return { oldName: oldClean, newName: newClean, updatedAssets: 0, merged: false };
+    }
+
+    const items = this.scan();
+    const existingCols = new Set<string>([
+      ...this.store.getSettings().customTaxonomy.collections,
+      ...items.flatMap((a) => a.collections),
+    ]);
+    const merged = existingCols.has(newClean);
+
+    this.store.renameCustomTag('collections', oldClean, newClean);
+
+    let updatedAssets = 0;
+    for (const item of items) {
+      if (!item.collections.includes(oldClean)) continue;
+      const nextCols = Array.from(
+        new Set(item.collections.map((c) => (c === oldClean ? newClean : c)).filter(Boolean)),
+      );
+      this.writeAssetCollectionsPreserveTime(item, nextCols);
+      updatedAssets += 1;
+    }
+
+    this.scan();
+    return { oldName: oldClean, newName: newClean, updatedAssets, merged };
+  }
+
+  deleteCollection(name: string): { deletedName: string; updatedAssets: number } {
+    const clean = name.trim();
+    if (!clean) throw new Error('合集名称不能为空');
+
+    this.store.removeCustomTag('collections', clean);
+
+    const items = this.scan();
+    let updatedAssets = 0;
+    for (const item of items) {
+      if (!item.collections.includes(clean)) continue;
+      const nextCols = item.collections.filter((c) => c !== clean);
+      this.writeAssetCollectionsPreserveTime(item, nextCols);
+      updatedAssets += 1;
+    }
+
+    this.scan();
+    return { deletedName: clean, updatedAssets };
   }
 
   updateFileSprite(id: string, relPath: string, spritePatch: Partial<SpriteConfig>): AssetItem {
@@ -838,6 +960,9 @@ export class AssetVault {
     patch: {
       addCollection?: string;
       removeCollection?: string;
+      moveFromCollection?: string;
+      moveToCollection?: string;
+      clearCollections?: boolean;
       category?: AssetCategory;
       addUsageTag?: string;
       addStyleTag?: string;
@@ -846,10 +971,13 @@ export class AssetVault {
     let count = 0;
     const addCol = patch.addCollection?.trim();
     const remCol = patch.removeCollection?.trim();
+    const moveFrom = patch.moveFromCollection?.trim();
+    const moveTo = patch.moveToCollection?.trim();
     const addUsage = patch.addUsageTag?.trim();
     const addStyle = patch.addStyleTag?.trim();
 
     if (addCol) this.store.addCustomTag('collections', addCol);
+    if (moveTo) this.store.addCustomTag('collections', moveTo);
     if (addUsage) this.store.addCustomTag('usageTags', addUsage);
     if (addStyle) this.store.addCustomTag('styleTags', addStyle);
 
@@ -858,7 +986,18 @@ export class AssetVault {
       if (!item) continue;
       const nextPatch: Partial<AssetMetaDisk> = {};
       if (patch.category) nextPatch.category = patch.category;
-      if (addCol || remCol) {
+      if (patch.clearCollections) {
+        nextPatch.collections = [];
+      } else if (moveTo) {
+        let cols: string[];
+        if (!moveFrom || moveFrom === '*') {
+          cols = [moveTo];
+        } else {
+          cols = item.collections.filter((c) => c !== moveFrom);
+          if (!cols.includes(moveTo)) cols.push(moveTo);
+        }
+        nextPatch.collections = cols;
+      } else if (addCol || remCol) {
         let cols = [...item.collections];
         if (addCol && !cols.includes(addCol)) cols.push(addCol);
         if (remCol) cols = cols.filter((c) => c !== remCol);
@@ -876,6 +1015,52 @@ export class AssetVault {
       }
     }
     return count;
+  }
+
+  diagnosePreviewHealth(item: AssetItem): string[] {
+    const hints: string[] = [];
+    const showcaseImgs = item.files.filter((f) => f.role === 'showcase' && f.kind === 'image');
+
+    if (
+      showcaseImgs.length > 0 &&
+      showcaseImgs.every((f) => f.width && f.height && Math.max(f.width, f.height) <= 64) &&
+      item.category !== 'pixel' &&
+      item.category !== 'ui'
+    ) {
+      hints.push('检测到所有预览图尺寸均 ≤ 64px，但大类非 pixel/ui；建议设为 pixel 或确认像素锐利模式以获得清晰放大预览。');
+    }
+
+    const unconfiguredStrips = showcaseImgs.filter(
+      (f) =>
+        f.ext !== '.gif' &&
+        f.width &&
+        f.height &&
+        f.width / f.height >= 2.8 &&
+        f.height <= 256 &&
+        !item.spriteMap?.[f.relPath]?.enabled,
+    );
+    if (unconfiguredStrips.length > 0) {
+      const names = unconfiguredStrips.slice(0, 2).map((f) => `${f.name}(${f.width}×${f.height})`).join('、');
+      hints.push(`检测到宽幅序列帧图 ${names} 尚未配置 sprite_map；补充列/行/FPS 后可自动裁剪首帧封面并独立切片播帧。`);
+    }
+
+    const htmlFile = item.files.find((f) => f.role === 'showcase' && f.kind === 'html');
+    if (htmlFile) {
+      try {
+        const full = this.resolveAssetFilePath(item.id, htmlFile.relPath);
+        const raw = fs.readFileSync(full, 'utf8');
+        const headTail = raw.length > 32768 ? raw.slice(0, 16384) + '\n' + raw.slice(-16384) : raw;
+        const hasResponsive =
+          /ResizeObserver|innerWidth|innerHeight|clientWidth|clientHeight|100vw|100vh|width:\s*100%|viewBox/i.test(headTail);
+        if (!hasResponsive) {
+          hints.push(`交互预览 ${htmlFile.name} 未检测到视口自适应代码，建议画布按 100% 容器自适应，避免在侧边栏中显示过小或裁切。`);
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+
+    return hints;
   }
 
   exportToProject(params: {
@@ -1110,6 +1295,9 @@ export class AssetVault {
     };
 
     this.writeMetaDisk(path.join(targetDir, META_FILENAME), meta);
+    if (meta.collections && meta.collections.length > 0) {
+      for (const c of meta.collections) this.store.addCustomTag('collections', c);
+    }
     const created = this.scan().find((a) => a.id === slug);
     if (!created) throw new Error('导入后未能扫描到新素材');
     return created;
@@ -1134,7 +1322,8 @@ export class AssetVault {
     const mimeType = getMimeType(full);
 
     if (asText) {
-      const maxText = 512 * 1024;
+      const ext = path.extname(full).toLowerCase();
+      const maxText = ext === '.html' || ext === '.htm' ? 6 * 1024 * 1024 : 512 * 1024;
       const buf = fs.readFileSync(full);
       const truncated = buf.length > maxText;
       const text = (truncated ? buf.subarray(0, maxText) : buf).toString('utf8');

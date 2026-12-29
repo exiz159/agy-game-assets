@@ -6,6 +6,41 @@ import { AssetVault, getMimeType } from './vault.js';
 
 export const PREVIEW_PORT = 47892;
 
+const IFRAME_WHEEL_BRIDGE_SCRIPT = `<script data-vault-wheel-bridge="1">
+(function(){
+  if (window.__vaultWheelBridge) return;
+  window.__vaultWheelBridge = true;
+  window.addEventListener('wheel', function(e){
+    var el = e.target;
+    while (el && el !== document.body && el !== document.documentElement) {
+      if (el instanceof Element) {
+        var cs = window.getComputedStyle(el);
+        var oy = cs.overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 4 && !e.ctrlKey) {
+          return;
+        }
+      }
+      el = el.parentElement;
+    }
+    e.preventDefault();
+    try {
+      window.parent.postMessage({ type: 'vault:iframe-wheel', deltaY: e.deltaY, ctrlKey: !!e.ctrlKey }, '*');
+    } catch (_) {}
+  }, { passive: false, capture: true });
+})();
+</script>`;
+
+export function injectIframeWheelBridge(html: string): string {
+  if (html.includes('data-vault-wheel-bridge="1"')) return html;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${IFRAME_WHEEL_BRIDGE_SCRIPT}\n</body>`);
+  }
+  if (/<\/html>/i.test(html)) {
+    return html.replace(/<\/html>/i, `${IFRAME_WHEEL_BRIDGE_SCRIPT}\n</html>`);
+  }
+  return `${html}\n${IFRAME_WHEEL_BRIDGE_SCRIPT}`;
+}
+
 export class LocalPreviewServer {
   private server: http.Server | null = null;
   private boundUrl = '';
@@ -20,7 +55,7 @@ export class LocalPreviewServer {
         const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${PREVIEW_PORT}`);
         if (reqUrl.pathname === '/health') {
           res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-          res.end(JSON.stringify({ ok: true }));
+          res.end(JSON.stringify({ ok: true, vaultDir: this.vault.getVaultDir() }));
           return;
         }
 
@@ -50,6 +85,23 @@ export class LocalPreviewServer {
 
         const stat = fs.statSync(fullPath);
         const mime = getMimeType(fullPath);
+        const ext = path.extname(fullPath).toLowerCase();
+
+        // Inject non-intrusive wheel-zoom bridge when requested by the vault preview iframe
+        if ((ext === '.html' || ext === '.htm') && reqUrl.searchParams.get('vault_preview') === '1') {
+          const rawHtml = fs.readFileSync(fullPath, 'utf8');
+          const bridged = Buffer.from(injectIframeWheelBridge(rawHtml), 'utf8');
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Length': bridged.length,
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-cache',
+            'Cross-Origin-Resource-Policy': 'cross-origin',
+          });
+          res.end(bridged);
+          return;
+        }
+
         const range = req.headers.range;
 
         if (range) {
@@ -89,9 +141,27 @@ export class LocalPreviewServer {
     await new Promise<void>((resolve) => {
       srv.once('error', () => {
         const probe = http.get(`http://127.0.0.1:${PREVIEW_PORT}/health`, (r) => {
-          this.boundUrl = r.statusCode === 200 ? `http://127.0.0.1:${PREVIEW_PORT}` : '';
-          r.resume();
-          resolve();
+          let body = '';
+          r.setEncoding('utf8');
+          r.on('data', (chunk) => {
+            body += chunk;
+          });
+          r.on('end', () => {
+            if (r.statusCode === 200) {
+              try {
+                const parsed = JSON.parse(body) as { ok?: boolean; vaultDir?: string };
+                const sameVault =
+                  !parsed.vaultDir ||
+                  path.resolve(parsed.vaultDir).toLowerCase() === path.resolve(this.vault.getVaultDir()).toLowerCase();
+                this.boundUrl = sameVault ? `http://127.0.0.1:${PREVIEW_PORT}` : '';
+              } catch {
+                this.boundUrl = '';
+              }
+            } else {
+              this.boundUrl = '';
+            }
+            resolve();
+          });
         });
         probe.on('error', () => {
           this.boundUrl = '';
