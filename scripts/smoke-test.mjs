@@ -93,7 +93,7 @@ try {
   const init = await rpc('initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
-    clientInfo: { name: 'smoke-test', version: '1.1.0' },
+    clientInfo: { name: 'smoke-test', version: '1.2.0' },
   });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
@@ -103,6 +103,7 @@ try {
   const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
   if (entrypoints.length !== 2) throw new Error(`Expected 2 entrypoints, got ${entrypoints.length}`);
   if (!tools.tools.find((t) => t.name === 'export_to_project')) throw new Error('export_to_project tool missing');
+  if (!tools.tools.find((t) => t.name === 'manage_collection')) throw new Error('manage_collection tool missing');
 
   const resources = await rpc('resources/list');
   const appRes = await rpc('resources/read', { uri: 'ui://game-assets/app.html' });
@@ -212,6 +213,115 @@ try {
     throw new Error(`Preview/source leaked into engine export: ${JSON.stringify(expRes.copiedFiles)}`);
   }
 
+  // Verify v1.2 features: collection create / rename / merge / safe delete, atomic asset move,
+  // large HTML (>600KB) no truncation, and preview health diagnostics!
+  const createdCol = await rpc('tools/call', {
+    name: 'app_manage_collection',
+    arguments: { action: 'create', name: '待合并合集' },
+  });
+  if (!createdCol.structuredContent?.bootstrap?.allCollections?.includes('待合并合集')) {
+    throw new Error('Failed to create empty collection');
+  }
+
+  // Atomic move from 科幻枪械包 -> 待合并合集
+  const moved = await rpc('tools/call', {
+    name: 'app_batch_update_assets',
+    arguments: {
+      ids: [created.id],
+      moveFromCollection: '科幻枪械包',
+      moveToCollection: '待合并合集',
+    },
+  });
+  const movedAsset = moved.structuredContent?.bootstrap?.assets?.find((a) => a.id === created.id);
+  if (!movedAsset?.collections?.includes('待合并合集') || movedAsset?.collections?.includes('科幻枪械包')) {
+    throw new Error(`Atomic move failed: ${JSON.stringify(movedAsset?.collections)}`);
+  }
+
+  // Rename collection (and preserve assets)
+  const renamed = await rpc('tools/call', {
+    name: 'app_manage_collection',
+    arguments: { action: 'rename', name: '待合并合集', newName: '脉冲武器库' },
+  });
+  if (renamed.structuredContent?.updatedAssets !== 1) throw new Error('Collection rename did not update asset');
+  if (!renamed.structuredContent?.bootstrap?.allCollections?.includes('脉冲武器库')) {
+    throw new Error('Renamed collection missing from bootstrap');
+  }
+  if (renamed.structuredContent?.bootstrap?.allCollections?.includes('待合并合集')) {
+    throw new Error('Old collection name still present after rename');
+  }
+
+  // Delete collection safely (assets must survive, tag must vanish from both taxonomy and asset!)
+  const deletedCol = await rpc('tools/call', {
+    name: 'app_manage_collection',
+    arguments: { action: 'delete', name: '脉冲武器库' },
+  });
+  if (deletedCol.structuredContent?.updatedAssets !== 1) throw new Error('Collection delete did not detach asset');
+  if (deletedCol.structuredContent?.bootstrap?.allCollections?.includes('脉冲武器库')) {
+    throw new Error('Deleted collection still present in bootstrap');
+  }
+  const survivingAsset = deletedCol.structuredContent?.bootstrap?.assets?.find((a) => a.id === created.id);
+  if (!survivingAsset || survivingAsset.collections.includes('脉冲武器库')) {
+    throw new Error('Asset deleted or kept deleted collection tag');
+  }
+
+  // Large HTML (>600KB) must NOT truncate via app_read_file_data(asText: true),
+  // square strip auto-detects spriteMap, and non-square unconfigured wide strip triggers previewHints!
+  const largeHtmlPath = path.join(tempSrcDir, 'large_preview.html');
+  const autoStripPath = path.join(tempSrcDir, 'auto_strip.png');
+  const unconfiguredWidePath = path.join(tempSrcDir, 'rifle_anim_raw.png');
+  const hugeComment = 'x'.repeat(650 * 1024);
+  fs.writeFileSync(largeHtmlPath, `<!doctype html><html><body><div>static</div><!-- ${hugeComment} --></body></html>`, 'utf8');
+  fs.writeFileSync(autoStripPath, makeMinimalPng(1024, 64));
+  fs.writeFileSync(unconfiguredWidePath, makeMinimalPng(576, 32));
+
+  const savedV12 = await rpc('tools/call', {
+    name: 'save_asset',
+    arguments: {
+      paths: [largeHtmlPath, autoStripPath, unconfiguredWidePath],
+      name: 'Preview Health Test',
+      category: 'pixel',
+    },
+  });
+  if (savedV12.structuredContent?.asset?.spriteMap?.['auto_strip.png']?.cols !== 16) {
+    throw new Error('Expected auto_strip.png (1024x64) to auto-detect 16 cols');
+  }
+  const healthHints = savedV12.structuredContent?.previewHints || [];
+  if (healthHints.length < 2) {
+    throw new Error(`Expected preview health warnings for wide strip & non-responsive HTML, got: ${JSON.stringify(healthHints)}`);
+  }
+  const largeHtmlRead = await rpc('tools/call', {
+    name: 'app_read_file_data',
+    arguments: {
+      assetId: savedV12.structuredContent.asset.id,
+      relPath: 'large_preview.html',
+      asText: true,
+    },
+  });
+  if (largeHtmlRead.structuredContent?.truncated !== false) {
+    throw new Error('Large HTML (>600KB) was unexpectedly truncated!');
+  }
+
+  // Verify Live2D pack (rig.json + parts/*.png + runtime/*.mjs) auto-detection & role separation
+  const live2dDir = path.join(tempSrcDir, 'live2d_demo');
+  fs.mkdirSync(path.join(live2dDir, 'parts'), { recursive: true });
+  fs.mkdirSync(path.join(live2dDir, 'runtime'), { recursive: true });
+  fs.writeFileSync(path.join(live2dDir, 'rig.json'), '{"schema":2,"parts":[]}', 'utf8');
+  fs.writeFileSync(path.join(live2dDir, 'preview.png'), makeMinimalPng(512, 512));
+  fs.writeFileSync(path.join(live2dDir, 'parts', 'face_base.png'), makeMinimalPng(256, 256));
+  fs.writeFileSync(path.join(live2dDir, 'runtime', 'player.mjs'), 'export const ok = true;\n', 'utf8');
+  const savedLive2d = await rpc('tools/call', {
+    name: 'save_asset',
+    arguments: { paths: [live2dDir], name: 'Live2D Smoke Char' },
+  });
+  const l2dAsset = savedLive2d.structuredContent?.asset;
+  if (!l2dAsset || l2dAsset.category !== 'live2d') {
+    throw new Error(`Expected live2d auto-category, got: ${l2dAsset?.category}`);
+  }
+  const l2dRoles = Object.fromEntries(l2dAsset.files.map((f) => [f.relPath, f.role]));
+  if (l2dRoles['parts/face_base.png'] !== 'engine' || l2dRoles['rig.json'] !== 'engine' || l2dRoles['runtime/player.mjs'] !== 'source') {
+    throw new Error(`Bad Live2D file roles: ${JSON.stringify(l2dRoles)}`);
+  }
+
   console.log(
     JSON.stringify(
       {
@@ -223,10 +333,12 @@ try {
         resourceCount: resources.resources.length,
         appHtmlBytes: html.length,
         appMimeType: mime,
-        verifiedV11: {
+        verifiedV12: {
           roles: roleByName,
           spriteMapIsolated: true,
-          collectionCounts: bsAfter.collectionCounts,
+          collectionCrudAndMoveOk: true,
+          largeHtmlUntruncated: true,
+          previewHealthHintsCount: healthHints.length,
           exportedGodotFiles: expRes.copiedFiles,
         },
         stderr: stderr.trim(),
