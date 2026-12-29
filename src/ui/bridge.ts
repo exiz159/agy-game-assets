@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import type { AssetItem } from '../shared/types.js';
+import type { AssetFileInfo, AssetItem } from '../shared/types.js';
 import { getCategoryLabel } from '../shared/taxonomy.js';
 
 export interface HostCaps {
@@ -14,7 +14,7 @@ export interface HostCaps {
 }
 
 export function createVaultApp() {
-  return new App({ name: '游戏素材库', version: '1.0.0' }, {});
+  return new App({ name: '游戏素材库', version: '1.1.0' }, {});
 }
 
 export function syncHostTheme(app: App, override: 'auto' | 'dark' | 'light' = 'auto') {
@@ -83,10 +83,27 @@ export function buildAssetReferenceBlock(asset: AssetItem): string {
     `- 主文件路径：${mainFull}`,
     `- 所在目录：${asset.folderPath}`,
   ];
+  if (asset.collections?.length > 0) lines.push(`- 所属合集：${asset.collections.join('、')}`);
+  if (asset.sourceProjectPath) lines.push(`- 关联源工程：${asset.sourceProjectPath}`);
   if (asset.usageTags.length > 0) lines.push(`- 内容用途：${asset.usageTags.join('、')}`);
   if (asset.styleTags.length > 0) lines.push(`- 美术风格：${asset.styleTags.join('、')}`);
   if (asset.genreTags.length > 0) lines.push(`- 适用游戏：${asset.genreTags.join('、')}`);
-  if (asset.sprite.enabled) {
+
+  const specParts: string[] = [];
+  if (asset.spec?.baseSize) specParts.push(`基准尺寸 ${asset.spec.baseSize}`);
+  if (asset.spec?.perspective) specParts.push(`视角 ${asset.spec.perspective}`);
+  if (asset.spec?.facing) specParts.push(`朝向 ${asset.spec.facing}`);
+  if (asset.spec?.outline) specParts.push(`描边 ${asset.spec.outline}`);
+  if (asset.spec?.anchors) specParts.push(`锚点 ${asset.spec.anchors}`);
+  if (asset.spec?.engineTarget) specParts.push(`目标引擎 ${asset.spec.engineTarget}`);
+  if (specParts.length > 0) lines.push(`- 技术规格：${specParts.join(' ｜ ')}`);
+
+  const activeSheets = Object.entries(asset.spriteMap || {})
+    .filter(([, cfg]) => cfg.enabled)
+    .map(([rel, cfg]) => `${rel} (${cfg.cols}×${cfg.rows} @ ${cfg.fps} FPS)`);
+  if (activeSheets.length > 0) {
+    lines.push(`- 序列帧配置：${activeSheets.join('；')}`);
+  } else if (asset.sprite.enabled) {
     lines.push(
       `- 序列帧配置：${asset.sprite.cols} 列 × ${asset.sprite.rows} 行，${asset.sprite.fps} FPS（像素清晰=${asset.sprite.pixelated ? '是' : '否'}）`,
     );
@@ -94,8 +111,15 @@ export function buildAssetReferenceBlock(asset: AssetItem): string {
   if (asset.palette.length > 0) lines.push(`- 色板：${asset.palette.join(', ')}`);
   if (asset.notes.trim()) lines.push(`- 制作说明：\n${asset.notes.trim()}`);
   if (asset.comfyPrompt.trim()) lines.push(`- ComfyUI 参数：\n${asset.comfyPrompt.trim()}`);
-  if (asset.files.length > 1) {
-    lines.push(`- 目录文件：${asset.files.slice(0, 12).map((f) => f.relPath).join(', ')}`);
+  if (asset.files.length > 0) {
+    const fmt = (f: AssetFileInfo) =>
+      f.width && f.height ? `${f.relPath} (${f.width}×${f.height})` : f.relPath;
+    const showcase = asset.files.filter((f) => f.role === 'showcase');
+    const engine = asset.files.filter((f) => f.role === 'engine');
+    const source = asset.files.filter((f) => f.role === 'source');
+    if (showcase.length > 0) lines.push(`- 成品与预览：${showcase.map(fmt).join(', ')}`);
+    if (engine.length > 0) lines.push(`- 引擎组件：${engine.map(fmt).join(', ')}`);
+    if (source.length > 0) lines.push(`- 源码/配置：${source.map(fmt).join(', ')}`);
   }
   return lines.join('\n');
 }
@@ -116,7 +140,6 @@ export function formatBytes(bytes: number): string {
 }
 
 export async function copyTextReliably(app: App | null, text: string): Promise<boolean> {
-  // 1. Prefer native OS clipboard via MCP server (immune to iframe permissions policy)
   if (app) {
     try {
       await callAppTool(app, 'app_copy_clipboard', { text });
@@ -125,14 +148,12 @@ export async function copyTextReliably(app: App | null, text: string): Promise<b
       // fall through to browser methods
     }
   }
-  // 2. Fallback to browser Clipboard API
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
     // fall through to execCommand
   }
-  // 3. Fallback to hidden textarea copy
   try {
     const ta = document.createElement('textarea');
     ta.value = text;

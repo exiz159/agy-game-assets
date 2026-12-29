@@ -1,8 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Film,
+  Filter,
+  FolderKanban,
   FolderOpen,
   FolderPlus,
+  Image as ImageIcon,
+  LayoutGrid,
   Layers,
+  Music,
   Plus,
   RefreshCw,
   Search,
@@ -13,8 +23,15 @@ import {
   X,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
-import { CATEGORIES } from '../shared/taxonomy.js';
-import type { AppPayload, AssetCategory, AssetItem, VaultBootstrap, VaultSettings } from '../shared/types.js';
+import { CATEGORIES, getCategoryShortLabel } from '../shared/taxonomy.js';
+import type {
+  AppPayload,
+  AssetCategory,
+  AssetItem,
+  SpriteConfig,
+  VaultBootstrap,
+  VaultSettings,
+} from '../shared/types.js';
 import {
   buildAssetReferenceBlock,
   callAppTool,
@@ -42,6 +59,25 @@ async function fileToBase64(file: File): Promise<string> {
   return btoa(bin);
 }
 
+function renderCatMiniIcon(cat: AssetCategory) {
+  switch (cat) {
+    case 'pixel':
+      return <Film size={12.5} />;
+    case 'image2d':
+      return <ImageIcon size={12.5} />;
+    case 'live2d':
+      return <Layers size={12.5} />;
+    case 'model3d':
+      return <Box size={12.5} />;
+    case 'vfx':
+      return <Sparkles size={12.5} />;
+    case 'audio':
+      return <Music size={12.5} />;
+    default:
+      return <Code2 size={12.5} />;
+  }
+}
+
 export const VaultApp: React.FC = () => {
   const appRef = useRef<App | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -58,18 +94,37 @@ export const VaultApp: React.FC = () => {
   const [bootstrap, setBootstrap] = useState<VaultBootstrap | null>(null);
   const [compact, setCompact] = useState(false);
 
+  // Multi-axis smart filters (collections + category + multi-select AND tags!)
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<AssetCategory | 'all'>('all');
-  const [usageFilter, setUsageFilter] = useState('');
-  const [styleFilter, setStyleFilter] = useState('');
-  const [genreFilter, setGenreFilter] = useState('');
+  const [collectionFilter, setCollectionFilter] = useState('');
+  const [usageFilters, setUsageFilters] = useState<string[]>([]);
+  const [styleFilters, setStyleFilters] = useState<string[]>([]);
+  const [genreFilters, setGenreFilters] = useState<string[]>([]);
   const [sourceFilter, setSourceFilter] = useState('');
   const [favOnly, setFavOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<'updated' | 'name'>('updated');
+  const [sortBy, setSortBy] = useState<'updated' | 'name' | 'size'>('updated');
+  const [groupMode, setGroupMode] = useState<'grid' | 'collection'>('grid');
 
+  // Sidebar collapsible sections & compact filter drawer
+  const [openSections, setOpenSections] = useState({
+    collections: true,
+    categories: true,
+    usage: true,
+    style: true,
+    genre: false,
+    source: false,
+  });
+  const [compactDrawerOpen, setCompactDrawerOpen] = useState(false);
+  const [addingSidebarCol, setAddingSidebarCol] = useState(false);
+  const [sidebarColDraft, setSidebarColDraft] = useState('');
+
+  // Selection, batch collection bar & modals
   const [selectedId, setSelectedId] = useState<string>('');
   const [lightbox, setLightbox] = useState<{ assetId: string; relPath?: string } | null>(null);
   const [refIds, setRefIds] = useState<string[]>([]);
+  const [batchColOpen, setBatchColOpen] = useState(false);
+  const [batchColDraft, setBatchColDraft] = useState('');
   const [showImport, setShowImport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [draggingOver, setDraggingOver] = useState(false);
@@ -80,10 +135,9 @@ export const VaultApp: React.FC = () => {
   const showToast = (msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(''), 2600);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 2800);
   };
 
-  // Connect to Antigravity MCP App Host
   useEffect(() => {
     const app = createVaultApp();
     appRef.current = app;
@@ -98,6 +152,7 @@ export const VaultApp: React.FC = () => {
       }
       if (sc.initialQuery) setQuery(sc.initialQuery);
       if (sc.initialCategory) setCategory(sc.initialCategory);
+      if (sc.initialCollection) setCollectionFilter(sc.initialCollection);
       if (sc.selectedAssetId) setSelectedId(sc.selectedAssetId);
       if (sc.viewMode === 'card') {
         document.body.classList.add('inline-card-mode');
@@ -116,20 +171,17 @@ export const VaultApp: React.FC = () => {
         setConnected(true);
         setCaps(readHostCaps(app));
         syncHostTheme(app, 'auto');
-        // Always fetch latest bootstrap on mount if tool result didn't deliver it yet
         const fresh = await callAppTool<VaultBootstrap>(app, 'app_get_bootstrap', {});
         if (fresh && fresh.settings) {
           setBootstrap((prev) => prev || fresh);
           syncHostTheme(app, fresh.settings.themeMode);
         }
       } catch {
-        // Standalone dev preview fallback
         setConnected(true);
       }
     })();
   }, []);
 
-  // Responsive wide vs compact side-pane layout
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
@@ -143,14 +195,50 @@ export const VaultApp: React.FC = () => {
 
   const assets = bootstrap?.assets || [];
 
+  // Only surface populated tags in filter sidebars (zero dead/empty clicks!) sorted by count desc
+  const populatedUsageTags = useMemo(() => {
+    const counts = bootstrap?.usageCounts || {};
+    return (bootstrap?.allUsageTags || [])
+      .filter((t) => (counts[t] || 0) > 0 || usageFilters.includes(t))
+      .sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+  }, [bootstrap, usageFilters]);
+
+  const populatedStyleTags = useMemo(() => {
+    const counts = bootstrap?.styleCounts || {};
+    return (bootstrap?.allStyleTags || [])
+      .filter((t) => (counts[t] || 0) > 0 || styleFilters.includes(t))
+      .sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+  }, [bootstrap, styleFilters]);
+
+  const populatedGenreTags = useMemo(() => {
+    const counts = bootstrap?.genreCounts || {};
+    return (bootstrap?.allGenreTags || [])
+      .filter((t) => (counts[t] || 0) > 0 || genreFilters.includes(t))
+      .sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+  }, [bootstrap, genreFilters]);
+
+  const populatedSourceTools = useMemo(() => {
+    const counts = bootstrap?.sourceCounts || {};
+    return (bootstrap?.allSourceTools || [])
+      .filter((t) => (counts[t] || 0) > 0 || sourceFilter === t)
+      .sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+  }, [bootstrap, sourceFilter]);
+
   const filteredAssets = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = assets.filter((a) => {
       if (favOnly && !a.favorite) return false;
       if (category !== 'all' && a.category !== category) return false;
-      if (usageFilter && !a.usageTags.includes(usageFilter)) return false;
-      if (styleFilter && !a.styleTags.includes(styleFilter)) return false;
-      if (genreFilter && !a.genreTags.includes(genreFilter)) return false;
+      if (collectionFilter) {
+        if (collectionFilter === '__uncollected__') {
+          if (a.collections.length > 0) return false;
+        } else if (!a.collections.includes(collectionFilter)) {
+          return false;
+        }
+      }
+      if (usageFilters.length > 0 && !usageFilters.every((t) => a.usageTags.includes(t))) return false;
+      if (styleFilters.length > 0 && !styleFilters.every((t) => a.styleTags.includes(t))) return false;
+      if (genreFilters.length > 0 && !genreFilters.every((t) => a.genreTags.includes(t))) return false;
       if (sourceFilter && a.sourceTool !== sourceFilter) return false;
       if (q) {
         const hay = [
@@ -158,6 +246,11 @@ export const VaultApp: React.FC = () => {
           a.notes,
           a.sourceTool,
           a.comfyPrompt,
+          a.sourceProjectPath,
+          a.spec?.baseSize || '',
+          a.spec?.perspective || '',
+          a.spec?.facing || '',
+          ...a.collections,
           ...a.usageTags,
           ...a.styleTags,
           ...a.genreTags,
@@ -173,8 +266,39 @@ export const VaultApp: React.FC = () => {
     if (sortBy === 'name') {
       return [...list].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
     }
+    if (sortBy === 'size') {
+      return [...list].sort((a, b) => b.totalSize - a.totalSize);
+    }
     return [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }, [assets, query, category, usageFilter, styleFilter, genreFilter, sourceFilter, favOnly, sortBy]);
+  }, [
+    assets,
+    query,
+    category,
+    collectionFilter,
+    usageFilters,
+    styleFilters,
+    genreFilters,
+    sourceFilter,
+    favOnly,
+    sortBy,
+  ]);
+
+  const groupedByCollection = useMemo(() => {
+    const map = new Map<string, AssetItem[]>();
+    for (const a of filteredAssets) {
+      const keys = a.collections.length > 0 ? a.collections : ['未归类合集'];
+      for (const k of keys) {
+        const arr = map.get(k) || [];
+        arr.push(a);
+        map.set(k, arr);
+      }
+    }
+    return Array.from(map.entries()).sort(([ka], [kb]) => {
+      if (ka === '未归类合集') return 1;
+      if (kb === '未归类合集') return -1;
+      return ka.localeCompare(kb, 'zh-CN');
+    });
+  }, [filteredAssets]);
 
   const selectedAsset = useMemo(
     () => assets.find((a) => a.id === selectedId) || null,
@@ -191,14 +315,29 @@ export const VaultApp: React.FC = () => {
     [refIds, assets],
   );
 
-  // Sync selected references to Antigravity conversation composer
+  const favCount = useMemo(() => assets.filter((a) => a.favorite).length, [assets]);
+  const uncollectedCount = useMemo(() => assets.filter((a) => a.collections.length === 0).length, [assets]);
+
+  const activeFilterCount =
+    (category !== 'all' ? 1 : 0) +
+    (collectionFilter ? 1 : 0) +
+    usageFilters.length +
+    styleFilters.length +
+    genreFilters.length +
+    (sourceFilter ? 1 : 0) +
+    (favOnly ? 1 : 0);
+
+  const toggleMulti = (setter: React.Dispatch<React.SetStateAction<string[]>>, tag: string) => {
+    setter((prev) => (prev.includes(tag) ? prev.filter((x) => x !== tag) : [...prev, tag]));
+  };
+
   const pushReferencesToHost = async (items: AssetItem[]) => {
     const app = appRef.current;
     if (!app) return;
     if (!caps.canUpdateContext) {
       const text = items.map(buildAssetReferenceBlock).join('\n\n');
       const ok = await copyTextReliably(app, text);
-      showToast(ok ? `已复制 ${items.length} 项素材参考说明，直接 Ctrl+V 粘贴发给 AI` : '复制失败');
+      showToast(ok ? `已复制 ${items.length} 项结构化参考说明，直接 Ctrl+V 粘贴发给 AI` : '复制失败');
       return;
     }
 
@@ -216,7 +355,7 @@ export const VaultApp: React.FC = () => {
         _meta: {
           'com.google.antigravity/ui': {
             label: `素材: ${a.name}`,
-            description: `${a.folderPath}${a.notes ? ` · ${a.notes.slice(0, 60)}` : ''}`,
+            description: `${a.folderPath}${a.spec?.baseSize ? ` · ${a.spec.baseSize}` : ''}${a.notes ? ` · ${a.notes.slice(0, 50)}` : ''}`,
             ...(groupLabel ? { group: { label: groupLabel } } : {}),
           },
         },
@@ -251,6 +390,59 @@ export const VaultApp: React.FC = () => {
       if (res.bootstrap) setBootstrap(res.bootstrap);
     } catch (e) {
       showToast(e instanceof Error ? e.message : '更新失败');
+    }
+  };
+
+  const handleSaveFileSprite = async (id: string, relPath: string, sprite: SpriteConfig) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool<{ asset: AssetItem; bootstrap: VaultBootstrap }>(app, 'app_update_file_sprite', {
+        id,
+        relPath,
+        sprite,
+      });
+      if (res.bootstrap) setBootstrap(res.bootstrap);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '保存序列帧设置失败');
+    }
+  };
+
+  const handleExportToProject = async (assetId: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool<{
+        cancelled?: boolean;
+        exportedDir?: string;
+        copiedFiles?: string[];
+        isGodotProject?: boolean;
+      }>(app, 'app_export_to_project', { assetId });
+      if (res.cancelled) return;
+      showToast(
+        `已导出 ${res.copiedFiles?.length || 0} 个引擎文件到 ${res.exportedDir}${res.isGodotProject ? '（Godot工程）' : ''}`,
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '导出失败');
+    }
+  };
+
+  const handleBatchAssignCollection = async (colName: string) => {
+    const clean = colName.trim();
+    const app = appRef.current;
+    if (!app || !clean || refIds.length === 0) return;
+    try {
+      const res = await callAppTool<{ updatedCount: number; bootstrap: VaultBootstrap }>(
+        app,
+        'app_batch_update_assets',
+        { ids: refIds, addCollection: clean },
+      );
+      if (res.bootstrap) setBootstrap(res.bootstrap);
+      setBatchColOpen(false);
+      setBatchColDraft('');
+      showToast(`已将 ${res.updatedCount} 项素材归入合集「${clean}」`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '批量归档失败');
     }
   };
 
@@ -329,7 +521,7 @@ export const VaultApp: React.FC = () => {
   };
 
   const handleOpenLocal = (
-    mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault',
+    mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault' | 'source_project',
     assetId?: string,
     relPath?: string,
   ) => {
@@ -352,7 +544,7 @@ export const VaultApp: React.FC = () => {
   };
 
   const handleAddCustomTag = async (
-    group: 'usageTags' | 'styleTags' | 'genreTags' | 'sourceTools',
+    group: 'collections' | 'usageTags' | 'styleTags' | 'genreTags' | 'sourceTools',
     tag: string,
   ) => {
     const app = appRef.current;
@@ -363,6 +555,18 @@ export const VaultApp: React.FC = () => {
       tag,
     });
     if (res.bootstrap) setBootstrap(res.bootstrap);
+  };
+
+  const commitSidebarCollection = async () => {
+    const clean = sidebarColDraft.trim();
+    if (!clean) {
+      setAddingSidebarCol(false);
+      return;
+    }
+    await handleAddCustomTag('collections', clean);
+    setSidebarColDraft('');
+    setAddingSidebarCol(false);
+    showToast(`已创建合集「${clean}」`);
   };
 
   const handleDropFiles = async (e: React.DragEvent) => {
@@ -388,23 +592,16 @@ export const VaultApp: React.FC = () => {
   const clearFilters = () => {
     setQuery('');
     setCategory('all');
-    setUsageFilter('');
-    setStyleFilter('');
-    setGenreFilter('');
+    setCollectionFilter('');
+    setUsageFilters([]);
+    setStyleFilters([]);
+    setGenreFilters([]);
     setSourceFilter('');
     setFavOnly(false);
   };
 
-  const hasActiveFilters =
-    Boolean(query) ||
-    category !== 'all' ||
-    Boolean(usageFilter) ||
-    Boolean(styleFilter) ||
-    Boolean(genreFilter) ||
-    Boolean(sourceFilter) ||
-    favOnly;
+  const hasActiveFilters = Boolean(query) || activeFilterCount > 0;
 
-  // Render Inline Card Mode if opened via show_asset_card
   if (payload?.viewMode === 'card' && appRef.current) {
     return (
       <InlineCardView
@@ -416,6 +613,26 @@ export const VaultApp: React.FC = () => {
       />
     );
   }
+
+  const renderCard = (a: AssetItem) => (
+    <AssetCard
+      key={a.id}
+      app={appRef.current!}
+      asset={a}
+      previewBaseUrl={bootstrap?.previewBaseUrl || ''}
+      selected={selectedId === a.id}
+      refPicked={refIds.includes(a.id)}
+      onSelect={() => setSelectedId(a.id)}
+      onOpenLightbox={() => {
+        setSelectedId(a.id);
+        setLightbox({ assetId: a.id });
+      }}
+      onToggleRef={(e) => {
+        e.stopPropagation();
+        toggleRefId(a.id);
+      }}
+    />
+  );
 
   return (
     <div
@@ -444,7 +661,7 @@ export const VaultApp: React.FC = () => {
           <Search size={14} className="search-icon" />
           <input
             className="search-input"
-            placeholder="搜名称、风格、用途、制作说明..."
+            placeholder="搜名称、合集、风格、用途、规格..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -479,203 +696,486 @@ export const VaultApp: React.FC = () => {
         </button>
       </header>
 
-      {/* Compact Top Filters (Side Pane Mode) */}
+      {/* Compact Top Filters (Side Pane Mode: Clean Pills + Smart Expandable Facet Drawer) */}
       {compact && (
         <div className="compact-filters">
           <div className="pill-scroll">
             <button
               type="button"
-              className={`tag-chip ${category === 'all' ? 'active' : ''}`}
-              onClick={() => setCategory('all')}
+              className={`tag-chip ${category === 'all' && !collectionFilter && !favOnly ? 'active' : ''}`}
+              onClick={() => {
+                setCategory('all');
+                setCollectionFilter('');
+                setFavOnly(false);
+              }}
             >
-              全部
+              全部 ({assets.length})
             </button>
-            {CATEGORIES.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                className={`tag-chip ${category === c.id ? 'active' : ''}`}
-                onClick={() => setCategory(c.id)}
-              >
-                {c.shortLabel}
-              </button>
-            ))}
-          </div>
-          <div className="compact-subrow">
-            <select
-              className="glass-select"
-              value={usageFilter}
-              onChange={(e) => setUsageFilter(e.target.value)}
-            >
-              <option value="">内容用途: 全部</option>
-              {(bootstrap?.allUsageTags || []).map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-            <select
-              className="glass-select"
-              value={styleFilter}
-              onChange={(e) => setStyleFilter(e.target.value)}
-            >
-              <option value="">美术风格: 全部</option>
-              {(bootstrap?.allStyleTags || []).map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-            <select
-              className="glass-select"
-              value={genreFilter}
-              onChange={(e) => setGenreFilter(e.target.value)}
-            >
-              <option value="">游戏类型: 全部</option>
-              {(bootstrap?.allGenreTags || []).map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
             <button
               type="button"
               className={`tag-chip ${favOnly ? 'active' : ''}`}
               onClick={() => setFavOnly((v) => !v)}
             >
-              <Star size={11} fill={favOnly ? 'currentColor' : 'none'} /> 收藏
+              <Star size={11} fill={favOnly ? 'currentColor' : 'none'} /> 收藏 ({favCount})
+            </button>
+            {(bootstrap?.allCollections || []).map((col) => (
+              <button
+                key={`col-${col}`}
+                type="button"
+                className={`tag-chip ${collectionFilter === col ? 'active' : ''}`}
+                onClick={() => setCollectionFilter((prev) => (prev === col ? '' : col))}
+              >
+                <FolderKanban size={10.5} /> {col} ({bootstrap?.collectionCounts?.[col] || 0})
+              </button>
+            ))}
+            {CATEGORIES.filter((c) => (bootstrap?.categoryCounts?.[c.id] || 0) > 0 || category === c.id).map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className={`tag-chip ${category === c.id ? 'active' : ''}`}
+                onClick={() => setCategory((prev) => (prev === c.id ? 'all' : c.id))}
+              >
+                {c.shortLabel} ({bootstrap?.categoryCounts?.[c.id] || 0})
+              </button>
+            ))}
+            <button
+              type="button"
+              className={`tag-chip ${compactDrawerOpen || usageFilters.length + styleFilters.length + genreFilters.length + (sourceFilter ? 1 : 0) > 0 ? 'active' : ''}`}
+              onClick={() => setCompactDrawerOpen((v) => !v)}
+            >
+              <Filter size={11} /> 筛选
+              {usageFilters.length + styleFilters.length + genreFilters.length + (sourceFilter ? 1 : 0) > 0
+                ? ` (${usageFilters.length + styleFilters.length + genreFilters.length + (sourceFilter ? 1 : 0)})`
+                : ''}
             </button>
           </div>
+
+          {compactDrawerOpen && (
+            <div className="compact-drawer">
+              {populatedUsageTags.length > 0 && (
+                <div className="drawer-row">
+                  <span className="drawer-label">用途</span>
+                  <div className="chip-cloud" style={{ padding: 0 }}>
+                    {populatedUsageTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${usageFilters.includes(t) ? 'active' : ''}`}
+                        onClick={() => toggleMulti(setUsageFilters, t)}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.usageCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {populatedStyleTags.length > 0 && (
+                <div className="drawer-row">
+                  <span className="drawer-label">风格</span>
+                  <div className="chip-cloud" style={{ padding: 0 }}>
+                    {populatedStyleTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${styleFilters.includes(t) ? 'active' : ''}`}
+                        onClick={() => toggleMulti(setStyleFilters, t)}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.styleCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {populatedGenreTags.length > 0 && (
+                <div className="drawer-row">
+                  <span className="drawer-label">类型</span>
+                  <div className="chip-cloud" style={{ padding: 0 }}>
+                    {populatedGenreTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${genreFilters.includes(t) ? 'active' : ''}`}
+                        onClick={() => toggleMulti(setGenreFilters, t)}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.genreCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {populatedSourceTools.length > 0 && (
+                <div className="drawer-row">
+                  <span className="drawer-label">来源</span>
+                  <div className="chip-cloud" style={{ padding: 0 }}>
+                    {populatedSourceTools.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${sourceFilter === t ? 'active' : ''}`}
+                        onClick={() => setSourceFilter((prev) => (prev === t ? '' : t))}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.sourceCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {/* Main Content Area */}
       <div className="vault-body">
-        {/* Left Filter Sidebar (Wide Full-Page Mode) */}
+        {/* Left Smart Faceted Sidebar (Wide Full-Page Mode) */}
         {!compact && (
           <aside className="filter-sidebar">
+            {/* Quick Views */}
+            <div className="cat-list">
+              <button
+                type="button"
+                className={`cat-item ${!hasActiveFilters ? 'active' : ''}`}
+                onClick={clearFilters}
+              >
+                <span className="cat-item-left">
+                  <LayoutGrid size={13} /> 全部素材
+                </span>
+                <span className="cat-count">{assets.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`cat-item ${favOnly ? 'active' : ''}`}
+                onClick={() => setFavOnly((v) => !v)}
+              >
+                <span className="cat-item-left">
+                  <Star size={13} fill={favOnly ? 'currentColor' : 'none'} /> 收藏夹
+                </span>
+                <span className="cat-count">{favCount}</span>
+              </button>
+            </div>
+
+            {/* Collections / Project Packs */}
             <div>
               <div className="sidebar-section-title">
-                <span>素材大类</span>
                 <button
                   type="button"
-                  className={`tag-chip ${favOnly ? 'active' : ''}`}
-                  style={{ padding: '2px 7px', fontSize: 10.5 }}
-                  onClick={() => setFavOnly((v) => !v)}
+                  className="section-toggle-btn"
+                  onClick={() => setOpenSections((s) => ({ ...s, collections: !s.collections }))}
                 >
-                  <Star size={10} fill={favOnly ? 'currentColor' : 'none'} /> 收藏
+                  {openSections.collections ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>合集 / 项目包</span>
                 </button>
-              </div>
-              <div className="cat-list">
                 <button
                   type="button"
-                  className={`cat-item ${category === 'all' ? 'active' : ''}`}
-                  onClick={() => setCategory('all')}
+                  className="btn btn-sm"
+                  style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                  onClick={() => {
+                    setOpenSections((s) => ({ ...s, collections: true }));
+                    setAddingSidebarCol((v) => !v);
+                  }}
+                  title="新建项目合集"
                 >
-                  <span>全部素材</span>
-                  <span className="cat-count">{bootstrap?.categoryCounts?.all || 0}</span>
+                  <Plus size={10} />
                 </button>
-                {CATEGORIES.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`cat-item ${category === c.id ? 'active' : ''}`}
-                    onClick={() => setCategory(c.id)}
-                    title={c.hint}
-                  >
-                    <span>{c.label}</span>
-                    <span className="cat-count">{bootstrap?.categoryCounts?.[c.id] || 0}</span>
-                  </button>
-                ))}
               </div>
+              {openSections.collections && (
+                <div className="cat-list">
+                  {addingSidebarCol && (
+                    <div style={{ display: 'flex', gap: 4, padding: '2px 4px 6px' }}>
+                      <input
+                        className="glass-input"
+                        style={{ height: 26, padding: '0 7px', fontSize: 11.5 }}
+                        placeholder="合集名..."
+                        autoFocus
+                        value={sidebarColDraft}
+                        onChange={(e) => setSidebarColDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void commitSidebarCollection();
+                          if (e.key === 'Escape') {
+                            setAddingSidebarCol(false);
+                            setSidebarColDraft('');
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        style={{ height: 26, padding: '0 8px' }}
+                        onClick={() => void commitSidebarCollection()}
+                      >
+                        建
+                      </button>
+                    </div>
+                  )}
+                  {(bootstrap?.allCollections || []).map((col) => (
+                    <button
+                      key={col}
+                      type="button"
+                      className={`cat-item ${collectionFilter === col ? 'active' : ''}`}
+                      onClick={() => setCollectionFilter((prev) => (prev === col ? '' : col))}
+                    >
+                      <span className="cat-item-left" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <FolderKanban size={12.5} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{col}</span>
+                      </span>
+                      <span className="cat-count">{bootstrap?.collectionCounts?.[col] || 0}</span>
+                    </button>
+                  ))}
+                  {uncollectedCount > 0 && (bootstrap?.allCollections || []).length > 0 && (
+                    <button
+                      type="button"
+                      className={`cat-item ${collectionFilter === '__uncollected__' ? 'active' : ''}`}
+                      style={{ opacity: 0.78 }}
+                      onClick={() =>
+                        setCollectionFilter((prev) => (prev === '__uncollected__' ? '' : '__uncollected__'))
+                      }
+                    >
+                      <span className="cat-item-left">未归类</span>
+                      <span className="cat-count">{uncollectedCount}</span>
+                    </button>
+                  )}
+                  {(bootstrap?.allCollections || []).length === 0 && !addingSidebarCol && (
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '2px 10px' }}>
+                      点右上角 + 按游戏项目归档
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
+            {/* Categories (non-empty highlighted, empty softly dimmed!) */}
             <div>
-              <div className="sidebar-section-title">内容用途</div>
-              <div className="chip-cloud">
-                {(bootstrap?.allUsageTags || []).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    className={`tag-chip ${usageFilter === t ? 'active' : ''}`}
-                    onClick={() => setUsageFilter((prev) => (prev === t ? '' : t))}
-                  >
-                    {t}
-                  </button>
-                ))}
+              <div className="sidebar-section-title">
+                <button
+                  type="button"
+                  className="section-toggle-btn"
+                  onClick={() => setOpenSections((s) => ({ ...s, categories: !s.categories }))}
+                >
+                  {openSections.categories ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>资产大类</span>
+                </button>
               </div>
+              {openSections.categories && (
+                <div className="cat-list">
+                  {CATEGORIES.map((c) => {
+                    const cnt = bootstrap?.categoryCounts?.[c.id] || 0;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className={`cat-item ${category === c.id ? 'active' : ''} ${cnt === 0 && category !== c.id ? 'cat-item-empty' : ''}`}
+                        onClick={() => setCategory((prev) => (prev === c.id ? 'all' : c.id))}
+                        title={c.hint}
+                      >
+                        <span className="cat-item-left">
+                          {renderCatMiniIcon(c.id)}
+                          <span>{c.label}</span>
+                        </span>
+                        <span className="cat-count">{cnt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            <div>
-              <div className="sidebar-section-title">美术风格</div>
-              <div className="chip-cloud">
-                {(bootstrap?.allStyleTags || []).map((t) => (
+            {/* Smart Live-Count Populated Tags Only (Multi-Select AND!) */}
+            {populatedUsageTags.length > 0 && (
+              <div>
+                <div className="sidebar-section-title">
                   <button
-                    key={t}
                     type="button"
-                    className={`tag-chip ${styleFilter === t ? 'active' : ''}`}
-                    onClick={() => setStyleFilter((prev) => (prev === t ? '' : t))}
+                    className="section-toggle-btn"
+                    onClick={() => setOpenSections((s) => ({ ...s, usage: !s.usage }))}
                   >
-                    {t}
+                    {openSections.usage ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    <span>内容用途</span>
                   </button>
-                ))}
+                  {usageFilters.length > 0 && <span className="cat-count">已选 {usageFilters.length}</span>}
+                </div>
+                {openSections.usage && (
+                  <div className="chip-cloud">
+                    {populatedUsageTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${usageFilters.includes(t) ? 'active' : ''}`}
+                        onClick={() => toggleMulti(setUsageFilters, t)}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.usageCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-            </div>
+            )}
 
-            <div>
-              <div className="sidebar-section-title">适用游戏类型</div>
-              <div className="chip-cloud">
-                {(bootstrap?.allGenreTags || []).map((t) => (
+            {populatedStyleTags.length > 0 && (
+              <div>
+                <div className="sidebar-section-title">
                   <button
-                    key={t}
                     type="button"
-                    className={`tag-chip ${genreFilter === t ? 'active' : ''}`}
-                    onClick={() => setGenreFilter((prev) => (prev === t ? '' : t))}
+                    className="section-toggle-btn"
+                    onClick={() => setOpenSections((s) => ({ ...s, style: !s.style }))}
                   >
-                    {t}
+                    {openSections.style ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    <span>美术风格</span>
                   </button>
-                ))}
+                  {styleFilters.length > 0 && <span className="cat-count">已选 {styleFilters.length}</span>}
+                </div>
+                {openSections.style && (
+                  <div className="chip-cloud">
+                    {populatedStyleTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${styleFilters.includes(t) ? 'active' : ''}`}
+                        onClick={() => toggleMulti(setStyleFilters, t)}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.styleCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-            </div>
+            )}
 
-            <div>
-              <div className="sidebar-section-title">来源工具</div>
-              <div className="chip-cloud">
-                {(bootstrap?.allSourceTools || []).map((t) => (
+            {populatedGenreTags.length > 0 && (
+              <div>
+                <div className="sidebar-section-title">
                   <button
-                    key={t}
                     type="button"
-                    className={`tag-chip ${sourceFilter === t ? 'active' : ''}`}
-                    onClick={() => setSourceFilter((prev) => (prev === t ? '' : t))}
+                    className="section-toggle-btn"
+                    onClick={() => setOpenSections((s) => ({ ...s, genre: !s.genre }))}
                   >
-                    {t}
+                    {openSections.genre ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    <span>适用游戏</span>
                   </button>
-                ))}
+                  {genreFilters.length > 0 && <span className="cat-count">已选 {genreFilters.length}</span>}
+                </div>
+                {openSections.genre && (
+                  <div className="chip-cloud">
+                    {populatedGenreTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${genreFilters.includes(t) ? 'active' : ''}`}
+                        onClick={() => toggleMulti(setGenreFilters, t)}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.genreCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-            </div>
+            )}
+
+            {populatedSourceTools.length > 0 && (
+              <div>
+                <div className="sidebar-section-title">
+                  <button
+                    type="button"
+                    className="section-toggle-btn"
+                    onClick={() => setOpenSections((s) => ({ ...s, source: !s.source }))}
+                  >
+                    {openSections.source ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    <span>来源工具</span>
+                  </button>
+                </div>
+                {openSections.source && (
+                  <div className="chip-cloud">
+                    {populatedSourceTools.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`tag-chip ${sourceFilter === t ? 'active' : ''}`}
+                        onClick={() => setSourceFilter((prev) => (prev === t ? '' : t))}
+                      >
+                        {t} <span className="chip-cnt">{bootstrap?.sourceCounts?.[t] || 0}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </aside>
         )}
 
-        {/* Center Gallery Grid */}
+        {/* Center Gallery */}
         <main className="gallery-pane">
           {assets.length > 0 && (
             <div className="gallery-toolbar">
               <div className="active-filter-pills">
                 <span>显示 {filteredAssets.length} 项</span>
+                {favOnly && (
+                  <span className="tag-chip active" onClick={() => setFavOnly(false)}>
+                    收藏 <X size={10} />
+                  </span>
+                )}
+                {collectionFilter && (
+                  <span className="tag-chip active" onClick={() => setCollectionFilter('')}>
+                    合集: {collectionFilter === '__uncollected__' ? '未归类' : collectionFilter} <X size={10} />
+                  </span>
+                )}
+                {category !== 'all' && (
+                  <span className="tag-chip active" onClick={() => setCategory('all')}>
+                    {getCategoryShortLabel(category)} <X size={10} />
+                  </span>
+                )}
+                {usageFilters.map((t) => (
+                  <span key={`u-${t}`} className="tag-chip active" onClick={() => toggleMulti(setUsageFilters, t)}>
+                    {t} <X size={10} />
+                  </span>
+                ))}
+                {styleFilters.map((t) => (
+                  <span key={`s-${t}`} className="tag-chip active" onClick={() => toggleMulti(setStyleFilters, t)}>
+                    {t} <X size={10} />
+                  </span>
+                ))}
+                {genreFilters.map((t) => (
+                  <span key={`g-${t}`} className="tag-chip active" onClick={() => toggleMulti(setGenreFilters, t)}>
+                    {t} <X size={10} />
+                  </span>
+                ))}
+                {sourceFilter && (
+                  <span className="tag-chip active" onClick={() => setSourceFilter('')}>
+                    {sourceFilter} <X size={10} />
+                  </span>
+                )}
                 {hasActiveFilters && (
                   <button type="button" className="btn btn-sm" onClick={clearFilters}>
-                    <X size={11} /> 清空筛选
+                    <X size={11} /> 清空
                   </button>
                 )}
               </div>
-              <select
-                className="glass-select"
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as 'updated' | 'name')}
-              >
-                <option value="updated">按最近更新</option>
-                <option value="name">按名称排序</option>
-              </select>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <div className="segmented-toggle" title="切换网格平铺 / 按合集分组展示">
+                  <button
+                    type="button"
+                    className={`seg-btn ${groupMode === 'grid' ? 'active' : ''}`}
+                    onClick={() => setGroupMode('grid')}
+                  >
+                    <LayoutGrid size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${groupMode === 'collection' ? 'active' : ''}`}
+                    onClick={() => setGroupMode('collection')}
+                  >
+                    <FolderKanban size={12} />
+                  </button>
+                </div>
+                <select
+                  className="glass-select"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as 'updated' | 'name' | 'size')}
+                >
+                  <option value="updated">按最近更新</option>
+                  <option value="name">按名称排序</option>
+                  <option value="size">按体积大小</option>
+                </select>
+              </div>
             </div>
           )}
 
@@ -713,16 +1213,16 @@ export const VaultApp: React.FC = () => {
 
                   <div className="empty-tips">
                     <div className="empty-tip-pill">
-                      <strong>像素与 2D</strong>
-                      支持序列帧播帧、透明底检查，自动提取 ComfyUI 提示词
+                      <strong>单图级序列帧</strong>
+                      每张精灵表独立保存列/行/FPS，封面图与不同帧数序列帧互不干扰
                     </div>
                     <div className="empty-tip-pill">
-                      <strong>3D 与特效</strong>
-                      GLB/OBJ 直接 360° 旋转查看，.blend 可一键导出预览，HTML 特效实时跑
+                      <strong>合集与一键导出</strong>
+                      按游戏项目归档，一键只拷贝引擎可用成品到 Godot/Unity 工程
                     </div>
                     <div className="empty-tip-pill">
-                      <strong>随时喂给 AI</strong>
-                      勾选素材点「设为参考」，直接让 AI 复刻同风格或接入游戏
+                      <strong>结构化 AI 参考</strong>
+                      附带尺寸/视角/朝向/色板规格，复刻同系列素材稳不跑偏
                     </div>
                   </div>
                 </div>
@@ -730,64 +1230,103 @@ export const VaultApp: React.FC = () => {
             ) : filteredAssets.length === 0 ? (
               <div className="empty-vault-stage">
                 <div className="empty-glass-card" style={{ maxWidth: 360, padding: '26px 22px' }}>
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>当前筛选条件下没有素材</div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>当前组合筛选条件下没有素材</div>
                   <button type="button" className="btn btn-primary btn-sm" onClick={clearFilters}>
                     恢复显示全部 ({assets.length})
                   </button>
                 </div>
               </div>
-            ) : (
-              <div className="gallery-grid">
-                {filteredAssets.map((a) => (
-                  <AssetCard
-                    key={a.id}
-                    app={appRef.current!}
-                    asset={a}
-                    previewBaseUrl={bootstrap?.previewBaseUrl || ''}
-                    selected={selectedId === a.id}
-                    refPicked={refIds.includes(a.id)}
-                    onSelect={() => setSelectedId(a.id)}
-                    onOpenLightbox={() => {
-                      setSelectedId(a.id);
-                      setLightbox({ assetId: a.id });
-                    }}
-                    onToggleRef={(e) => {
-                      e.stopPropagation();
-                      toggleRefId(a.id);
-                    }}
-                  />
+            ) : groupMode === 'collection' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                {groupedByCollection.map(([colName, list]) => (
+                  <section key={colName} className="collection-group">
+                    <div className="collection-group-header">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
+                        <FolderKanban size={14} style={{ color: 'var(--accent-text)' }} />
+                        {colName}
+                      </span>
+                      <span className="brand-count">{list.length}</span>
+                    </div>
+                    <div className="gallery-grid">{list.map(renderCard)}</div>
+                  </section>
                 ))}
               </div>
+            ) : (
+              <div className="gallery-grid">{filteredAssets.map(renderCard)}</div>
             )}
           </div>
 
-          {/* Floating Multi-Select Reference Dock */}
+          {/* Floating Multi-Select Action Dock (AI Reference + Batch Collection Organize!) */}
           {pickedRefAssets.length > 0 && !(compact && selectedAsset) && (
-            <div className="ref-dock">
-              <div className="ref-dock-items">
-                <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>
-                  已选 {pickedRefAssets.length} 项
-                </span>
-                {pickedRefAssets.slice(0, 4).map((a) => (
-                  <span key={a.id} className="tag-chip active" onClick={() => toggleRefId(a.id)}>
-                    {a.name} <X size={10} />
+            <div className="ref-dock" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+              {batchColOpen && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {(bootstrap?.allCollections || []).map((col) => (
+                    <button
+                      key={col}
+                      type="button"
+                      className="tag-chip"
+                      onClick={() => void handleBatchAssignCollection(col)}
+                    >
+                      <FolderKanban size={10} /> {col}
+                    </button>
+                  ))}
+                  <div style={{ display: 'flex', gap: 5, flex: 1, minWidth: 140 }}>
+                    <input
+                      className="glass-input"
+                      style={{ height: 26, padding: '0 8px', fontSize: 11.5 }}
+                      placeholder="输入新合集名回车..."
+                      value={batchColDraft}
+                      onChange={(e) => setBatchColDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleBatchAssignCollection(batchColDraft);
+                        if (e.key === 'Escape') setBatchColOpen(false);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      style={{ height: 26 }}
+                      onClick={() => void handleBatchAssignCollection(batchColDraft)}
+                    >
+                      归档
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div className="ref-dock-items">
+                  <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>
+                    已选 {pickedRefAssets.length} 项
                   </span>
-                ))}
-                {pickedRefAssets.length > 4 && (
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>+{pickedRefAssets.length - 4}</span>
-                )}
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                <button type="button" className="btn btn-sm" onClick={() => setRefIds([])}>
-                  清空
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => void pushReferencesToHost(pickedRefAssets)}
-                >
-                  <Sparkles size={12} /> {caps.canUpdateContext ? '设为 AI 参考' : '复制给 AI'}
-                </button>
+                  {pickedRefAssets.slice(0, 3).map((a) => (
+                    <span key={a.id} className="tag-chip active" onClick={() => toggleRefId(a.id)}>
+                      {a.name} <X size={10} />
+                    </span>
+                  ))}
+                  {pickedRefAssets.length > 3 && (
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>+{pickedRefAssets.length - 3}</span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${batchColOpen ? 'btn-primary' : ''}`}
+                    onClick={() => setBatchColOpen((v) => !v)}
+                  >
+                    <FolderKanban size={12} /> 归入合集
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => setRefIds([])}>
+                    清空
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void pushReferencesToHost(pickedRefAssets)}
+                  >
+                    <Sparkles size={12} /> {caps.canUpdateContext ? '设为 AI 参考' : '复制给 AI'}
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -802,6 +1341,7 @@ export const VaultApp: React.FC = () => {
             compact={compact}
             caps={caps}
             refPicked={refIds.includes(selectedAsset.id)}
+            allCollections={bootstrap?.allCollections || []}
             allUsageTags={bootstrap?.allUsageTags || []}
             allStyleTags={bootstrap?.allStyleTags || []}
             allGenreTags={bootstrap?.allGenreTags || []}
@@ -809,6 +1349,8 @@ export const VaultApp: React.FC = () => {
             onClose={() => setSelectedId('')}
             onExpandLightbox={(relPath) => setLightbox({ assetId: selectedAsset.id, relPath })}
             onUpdate={handleUpdateAsset}
+            onSaveFileSprite={handleSaveFileSprite}
+            onExportToProject={handleExportToProject}
             onDelete={handleDeleteAsset}
             onGenerateBlendPreview={handleGenerateBlendPreview}
             onOpenLocal={(mode, id, rel) => handleOpenLocal(mode, id, rel)}
@@ -860,7 +1402,7 @@ export const VaultApp: React.FC = () => {
           initialRelPath={lightbox?.relPath}
           previewBaseUrl={bootstrap?.previewBaseUrl || ''}
           onClose={() => setLightbox(null)}
-          onSaveSprite={(id, sprite) => void handleUpdateAsset(id, { sprite })}
+          onSaveFileSprite={(id, rel, sprite) => void handleSaveFileSprite(id, rel, sprite)}
           onGenerateBlendPreview={handleGenerateBlendPreview}
           onOpenLocal={(mode, id, rel) => handleOpenLocal(mode, id, rel)}
           onToast={showToast}

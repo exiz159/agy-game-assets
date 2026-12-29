@@ -1,5 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Box, Check, Code2, Film, Image as ImageIcon, Layers, Maximize2, Music, Plus, Sparkles, Star } from 'lucide-react';
+import {
+  Box,
+  Check,
+  Code2,
+  Film,
+  FolderKanban,
+  Image as ImageIcon,
+  Layers,
+  Maximize2,
+  Music,
+  Plus,
+  Sparkles,
+  Star,
+} from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { getCategoryShortLabel } from '../../shared/taxonomy.js';
 import type { AssetCategory, AssetItem } from '../../shared/types.js';
@@ -95,7 +108,9 @@ export const AssetCard: React.FC<Props> = ({
     };
   }, [app, asset.id, asset.previewFile, asset.updatedAt, previewBaseUrl, isPreviewImage, isPreviewVideo, previewFileObj]);
 
-  const tagsToShow = [...asset.usageTags, ...asset.styleTags, ...asset.genreTags].slice(0, 2);
+  const previewPixelated =
+    asset.category === 'pixel' || Boolean(asset.spriteMap?.[asset.previewFile]?.pixelated && asset.category === 'vfx');
+  const tagsToShow = [...asset.usageTags, ...asset.styleTags].slice(0, 2);
 
   return (
     <div
@@ -112,7 +127,7 @@ export const AssetCard: React.FC<Props> = ({
             src={thumbSrc}
             alt={asset.name}
             loading="lazy"
-            className={`asset-thumb-img ${asset.category === 'pixel' || asset.sprite.pixelated ? 'pixelated' : ''}`}
+            className={`asset-thumb-img ${previewPixelated ? 'pixelated' : ''}`}
           />
         ) : thumbSrc && isPreviewVideo ? (
           <video
@@ -145,7 +160,7 @@ export const AssetCard: React.FC<Props> = ({
           type="button"
           className={`card-ref-toggle ${refPicked ? 'picked' : ''}`}
           onClick={onToggleRef}
-          title={refPicked ? '取消选中参考' : '加入 AI 参考列表'}
+          title={refPicked ? '取消选中' : '加入多选（批量整理 / AI 参考）'}
         >
           {refPicked ? <Check size={13} /> : <Plus size={13} />}
         </button>
@@ -170,7 +185,12 @@ export const AssetCard: React.FC<Props> = ({
           {asset.name}
         </div>
         <div className="asset-card-tags">
-          {asset.sourceTool && <span className="mini-tag">{asset.sourceTool}</span>}
+          {asset.collections?.[0] && (
+            <span className="mini-tag mini-tag-collection" title={`合集：${asset.collections.join(' / ')}`}>
+              <FolderKanban size={9.5} />
+              {asset.collections[0]}
+            </span>
+          )}
           {tagsToShow.map((t) => (
             <span key={t} className="mini-tag">
               {t}

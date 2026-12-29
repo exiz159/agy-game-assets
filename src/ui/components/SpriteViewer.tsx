@@ -13,7 +13,7 @@ interface Props {
   extraImageFiles: string[];
   fullscreen?: boolean;
   onExpand?: () => void;
-  onSaveSprite: (next: SpriteConfig) => void;
+  onSaveSprite: (relPath: string, next: SpriteConfig) => void;
 }
 
 type StageBg = 'checker' | 'dark' | 'light' | 'glass';
@@ -53,6 +53,8 @@ export const SpriteViewer: React.FC<Props> = ({
   const imgObjRef = useRef<HTMLImageElement | null>(null);
   const multiImgsRef = useRef<HTMLImageElement[]>([]);
 
+  const isGif = relPath.toLowerCase().endsWith('.gif');
+
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -66,19 +68,18 @@ export const SpriteViewer: React.FC<Props> = ({
     return () => ro.disconnect();
   }, []);
 
+  // Strictly bind playback state to THIS file's per-file sprite config (never leaks across sibling images!)
   useEffect(() => {
-    // Only auto-enable sprite mode on actual sprite sheets, not single cover previews like preview.png
-    const looksLikeSheet = /sheet|strip|frames|anim|walk|idle|attack|run|序列/i.test(relPath);
-    setAnimateMode(looksLikeSheet ? true : Boolean(sprite.enabled) && !/preview|cover|thumb/i.test(relPath));
+    setAnimateMode(!isGif && Boolean(sprite.enabled));
     setCols(sprite.cols || 4);
     setRows(sprite.rows || 1);
     setFrameCount(sprite.frameCount || 0);
     setFps(sprite.fps || 8);
     setPixelated(sprite.pixelated ?? isPixelCategory);
-    setUseMultiFiles(Boolean(sprite.frameFiles && sprite.frameFiles.length >= 2));
+    setUseMultiFiles(!isGif && Boolean(sprite.frameFiles && sprite.frameFiles.length >= 2));
     setFrameIdx(0);
     setZoom(1);
-  }, [assetId, relPath, isPixelCategory]);
+  }, [assetId, relPath, isPixelCategory, isGif, sprite.enabled, sprite.cols, sprite.rows, sprite.frameCount, sprite.fps, sprite.pixelated]);
 
   useEffect(() => {
     let cancelled = false;
@@ -220,7 +221,7 @@ export const SpriteViewer: React.FC<Props> = ({
   }, [animateMode, frameIdx, cols, rows, totalFrames, zoom, pixelated, imgDims, useMultiFiles, frameUrls, stageSize]);
 
   const persistSprite = (overrides?: Partial<SpriteConfig>) => {
-    onSaveSprite({
+    onSaveSprite(relPath, {
       enabled: overrides?.enabled ?? animateMode,
       cols: overrides?.cols ?? cols,
       rows: overrides?.rows ?? rows,
@@ -301,17 +302,20 @@ export const SpriteViewer: React.FC<Props> = ({
 
       <div className="stage-toolbar">
         <div className="stage-group">
-          <button
-            type="button"
-            className={`btn btn-sm ${animateMode ? 'btn-primary' : ''}`}
-            onClick={() => {
-              const next = !animateMode;
-              setAnimateMode(next);
-              persistSprite({ enabled: next });
-            }}
-          >
-            <Film size={12} /> 序列帧播放
-          </button>
+          {!isGif && (
+            <button
+              type="button"
+              className={`btn btn-sm ${animateMode ? 'btn-primary' : ''}`}
+              title="仅针对当前选中的这张图片单独保存序列帧切片设置"
+              onClick={() => {
+                const next = !animateMode;
+                setAnimateMode(next);
+                persistSprite({ enabled: next });
+              }}
+            >
+              <Film size={12} /> 单图切片播帧
+            </button>
+          )}
           <button
             type="button"
             className={`btn btn-sm ${pixelated ? 'btn-primary' : ''}`}

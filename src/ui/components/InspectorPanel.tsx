@@ -4,11 +4,17 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Code2,
   Copy,
+  ExternalLink,
   File as FileIcon,
+  FolderKanban,
   FolderOpen,
+  FolderOutput,
+  Layers,
   Maximize2,
   Plus,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Tag,
@@ -16,8 +22,13 @@ import {
   X,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
-import { CATEGORIES } from '../../shared/taxonomy.js';
-import type { AssetCategory, AssetItem, SpriteConfig } from '../../shared/types.js';
+import {
+  CATEGORIES,
+  DEFAULT_FACINGS,
+  DEFAULT_PERSPECTIVES,
+  USAGE_GROUPS,
+} from '../../shared/taxonomy.js';
+import type { AssetCategory, AssetItem, AssetSpec, SpriteConfig } from '../../shared/types.js';
 import { buildAssetReferenceBlock, copyTextReliably, formatBytes, type HostCaps } from '../bridge.js';
 import { MediaAndVfxViewer } from './MediaAndVfxViewer.js';
 import { Model3DViewer } from './Model3DViewer.js';
@@ -30,6 +41,7 @@ interface Props {
   compact: boolean;
   caps: HostCaps;
   refPicked: boolean;
+  allCollections: string[];
   allUsageTags: string[];
   allStyleTags: string[];
   allGenreTags: string[];
@@ -37,12 +49,21 @@ interface Props {
   onClose: () => void;
   onExpandLightbox: (relPath?: string) => void;
   onUpdate: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  onSaveFileSprite: (id: string, relPath: string, sprite: SpriteConfig) => Promise<void>;
+  onExportToProject: (assetId: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onGenerateBlendPreview: (assetId: string, blendRelPath: string) => Promise<void>;
-  onOpenLocal: (mode: 'folder' | 'default' | 'blender' | 'godot', assetId: string, relPath?: string) => void;
+  onOpenLocal: (
+    mode: 'folder' | 'default' | 'blender' | 'godot' | 'source_project',
+    assetId: string,
+    relPath?: string,
+  ) => void;
   onToggleRef: () => void;
   onAttachSingleRef: (asset: AssetItem) => Promise<void>;
-  onAddCustomTag: (group: 'usageTags' | 'styleTags' | 'genreTags' | 'sourceTools', tag: string) => Promise<void>;
+  onAddCustomTag: (
+    group: 'collections' | 'usageTags' | 'styleTags' | 'genreTags' | 'sourceTools',
+    tag: string,
+  ) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -53,6 +74,7 @@ export const InspectorPanel: React.FC<Props> = ({
   compact,
   caps,
   refPicked,
+  allCollections,
   allUsageTags,
   allStyleTags,
   allGenreTags,
@@ -60,6 +82,8 @@ export const InspectorPanel: React.FC<Props> = ({
   onClose,
   onExpandLightbox,
   onUpdate,
+  onSaveFileSprite,
+  onExportToProject,
   onDelete,
   onGenerateBlendPreview,
   onOpenLocal,
@@ -71,10 +95,17 @@ export const InspectorPanel: React.FC<Props> = ({
   const [nameDraft, setNameDraft] = useState(asset.name);
   const [notesDraft, setNotesDraft] = useState(asset.notes);
   const [sourceDraft, setSourceDraft] = useState(asset.sourceTool);
+  const [specDraft, setSpecDraft] = useState<AssetSpec>(asset.spec || {});
+  const [sourceProjDraft, setSourceProjDraft] = useState(asset.sourceProjectPath || '');
   const [activeRelPath, setActiveRelPath] = useState(
     asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '',
   );
+  const [showInternalFiles, setShowInternalFiles] = useState(false);
   const [editingTags, setEditingTags] = useState(false);
+  const [editingSpec, setEditingSpec] = useState(false);
+  const [addingCollection, setAddingCollection] = useState(false);
+  const [newCollectionVal, setNewCollectionVal] = useState('');
+  const [exporting, setExporting] = useState(false);
   const [customInput, setCustomInput] = useState<{
     group: 'usageTags' | 'styleTags' | 'genreTags' | null;
     value: string;
@@ -88,18 +119,50 @@ export const InspectorPanel: React.FC<Props> = ({
     setNameDraft(asset.name);
     setNotesDraft(asset.notes);
     setSourceDraft(asset.sourceTool);
-    setActiveRelPath(asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '');
+    setSpecDraft(asset.spec || {});
+    setSourceProjDraft(asset.sourceProjectPath || '');
+    const initRel = asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '';
+    setActiveRelPath(initRel);
+    const f = asset.files.find((x) => x.relPath === initRel);
+    setShowInternalFiles(Boolean(f && f.role !== 'showcase'));
     setConfirmDelete(false);
     setEditingTags(false);
+    setEditingSpec(false);
+    setAddingCollection(false);
+    setNewCollectionVal('');
   }, [asset.id, asset.preview3dFile]);
 
   const activeFile = asset.files.find((f) => f.relPath === activeRelPath) || asset.files[0];
-  const extraImages = asset.files.filter((f) => f.kind === 'image' && f.ext !== '.gif').map((f) => f.relPath);
+  const showcaseFiles = asset.files.filter((f) => f.role === 'showcase');
+  const internalFiles = asset.files.filter((f) => f.role !== 'showcase');
+  const visiblePrimaryTabs = showcaseFiles.length > 0 ? showcaseFiles : asset.files;
+  const extraImages = showcaseFiles
+    .filter((f) => f.kind === 'image' && f.ext !== '.gif')
+    .map((f) => f.relPath);
+  const activeSpriteCfg =
+    (activeFile && asset.spriteMap?.[activeFile.relPath]) || {
+      ...asset.sprite,
+      enabled: false,
+    };
 
-  const toggleTag = (field: 'usageTags' | 'styleTags' | 'genreTags', tag: string) => {
-    const current = asset[field];
+  const toggleTag = (field: 'usageTags' | 'styleTags' | 'genreTags' | 'collections', tag: string) => {
+    const current = asset[field] || [];
     const next = current.includes(tag) ? current.filter((t) => t !== tag) : [...current, tag];
     void onUpdate(asset.id, { [field]: next });
+  };
+
+  const commitNewCollection = async () => {
+    const clean = newCollectionVal.trim();
+    if (!clean) {
+      setAddingCollection(false);
+      return;
+    }
+    await onAddCustomTag('collections', clean);
+    if (!asset.collections.includes(clean)) {
+      await onUpdate(asset.id, { collections: [...asset.collections, clean] });
+    }
+    setNewCollectionVal('');
+    setAddingCollection(false);
   };
 
   const commitCustomTag = async (group: 'usageTags' | 'styleTags' | 'genreTags') => {
@@ -115,8 +178,12 @@ export const InspectorPanel: React.FC<Props> = ({
     setCustomInput({ group: null, value: '' });
   };
 
-  const handleSaveSprite = (next: SpriteConfig) => {
-    void onUpdate(asset.id, { sprite: next });
+  const handleSaveSpec = () => {
+    void onUpdate(asset.id, {
+      spec: specDraft,
+      sourceProjectPath: sourceProjDraft.trim(),
+    });
+    onToast('已保存技术规格与源工程关联');
   };
 
   const handleAddColor = (hex: string) => {
@@ -141,14 +208,98 @@ export const InspectorPanel: React.FC<Props> = ({
   const handleCopyReference = async () => {
     const text = buildAssetReferenceBlock(asset);
     const ok = await copyTextReliably(app, text);
-    onToast(ok ? '已复制文字参考说明，直接 Ctrl+V 粘贴发给 AI 即可' : '复制失败');
+    onToast(ok ? '已复制结构化参考说明，直接 Ctrl+V 粘贴发给 AI 即可' : '复制失败');
   };
 
-  const renderTagPicker = (
-    title: string,
-    field: 'usageTags' | 'styleTags' | 'genreTags',
-    options: string[],
-  ) => (
+  const handleExportClick = async () => {
+    setExporting(true);
+    try {
+      await onExportToProject(asset.id);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const renderUsagePicker = () => {
+    const knownGrouped = new Set(USAGE_GROUPS.flatMap((g) => g.tags));
+    const ungrouped = allUsageTags.filter((t) => !knownGrouped.has(t));
+    return (
+      <div className="field-block">
+        <div className="field-label">
+          <span>内容用途（按游戏实体分组）</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+            onClick={() =>
+              setCustomInput((prev) =>
+                prev.group === 'usageTags' ? { group: null, value: '' } : { group: 'usageTags', value: '' },
+              )
+            }
+          >
+            <Plus size={11} /> 自定义
+          </button>
+        </div>
+        {customInput.group === 'usageTags' && (
+          <div style={{ display: 'flex', gap: 6 }}>
+            <input
+              className="glass-input"
+              style={{ height: 28, padding: '0 9px', fontSize: 12 }}
+              placeholder="输入新的用途标签后回车..."
+              autoFocus
+              value={customInput.value}
+              onChange={(e) => setCustomInput({ group: 'usageTags', value: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void commitCustomTag('usageTags');
+                if (e.key === 'Escape') setCustomInput({ group: null, value: '' });
+              }}
+            />
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => void commitCustomTag('usageTags')}>
+              添加
+            </button>
+          </div>
+        )}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {USAGE_GROUPS.map((grp) => (
+            <div key={grp.id} className="usage-group-row">
+              <span className="usage-group-label">{grp.label}</span>
+              <div className="chip-cloud" style={{ padding: 0 }}>
+                {grp.tags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`tag-chip ${asset.usageTags.includes(tag) ? 'active' : ''}`}
+                    onClick={() => toggleTag('usageTags', tag)}
+                  >
+                    {tag}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+          {ungrouped.length > 0 && (
+            <div className="usage-group-row">
+              <span className="usage-group-label">自定义</span>
+              <div className="chip-cloud" style={{ padding: 0 }}>
+                {ungrouped.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`tag-chip ${asset.usageTags.includes(tag) ? 'active' : ''}`}
+                    onClick={() => toggleTag('usageTags', tag)}
+                  >
+                    {tag}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderTagPicker = (title: string, field: 'styleTags' | 'genreTags', options: string[]) => (
     <div className="field-block">
       <div className="field-label">
         <span>{title}</span>
@@ -208,6 +359,14 @@ export const InspectorPanel: React.FC<Props> = ({
     ...asset.genreTags.map((t) => ({ field: 'genreTags' as const, tag: t })),
   ];
 
+  const specBadges = [
+    asset.spec?.baseSize,
+    asset.spec?.perspective,
+    asset.spec?.facing,
+    asset.spec?.outline ? `描边 ${asset.spec.outline}` : '',
+    asset.spec?.engineTarget,
+  ].filter(Boolean) as string[];
+
   return (
     <aside className="inspector-pane">
       {/* Header */}
@@ -257,7 +416,7 @@ export const InspectorPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Pinned Top Interactive Preview Stage (never scrolls away!) */}
+      {/* Pinned Top Interactive Preview Stage */}
       <div className="inspector-stage-pin">
         {activeFile && activeFile.kind === 'model3d' ? (
           <Model3DViewer
@@ -273,10 +432,10 @@ export const InspectorPanel: React.FC<Props> = ({
             assetId={asset.id}
             relPath={activeFile.relPath}
             isPixelCategory={asset.category === 'pixel'}
-            sprite={asset.sprite}
+            sprite={activeSpriteCfg}
             extraImageFiles={extraImages}
             onExpand={() => onExpandLightbox(activeFile.relPath)}
-            onSaveSprite={handleSaveSprite}
+            onSaveSprite={(rel, next) => void onSaveFileSprite(asset.id, rel, next)}
           />
         ) : activeFile ? (
           <MediaAndVfxViewer
@@ -293,25 +452,56 @@ export const InspectorPanel: React.FC<Props> = ({
           />
         ) : null}
 
-        {asset.files.length > 1 && (
-          <div className="pill-scroll">
-            {asset.files.map((f) => (
-              <button
-                key={f.relPath}
-                type="button"
-                className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
-                onClick={() => setActiveRelPath(f.relPath)}
-                title={`${f.relPath} (${formatBytes(f.size)})`}
-              >
-                <FileIcon size={11} />
-                {f.name}
-              </button>
-            ))}
+        {/* Clean Role-Separated File Switcher: Showcase files front & center; Engine/Source collapsed neatly! */}
+        {(visiblePrimaryTabs.length > 1 || internalFiles.length > 0) && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <div className="pill-scroll">
+              {visiblePrimaryTabs.map((f) => (
+                <button
+                  key={f.relPath}
+                  type="button"
+                  className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
+                  onClick={() => setActiveRelPath(f.relPath)}
+                  title={`${f.relPath}${f.width && f.height ? ` (${f.width}×${f.height})` : ''} · ${formatBytes(f.size)}`}
+                >
+                  <FileIcon size={11} />
+                  {f.name}
+                </button>
+              ))}
+              {internalFiles.length > 0 && (
+                <button
+                  type="button"
+                  className={`tag-chip tag-chip-muted ${showInternalFiles ? 'active' : ''}`}
+                  onClick={() => setShowInternalFiles((v) => !v)}
+                  title="展开/收起引擎贴图蒙版、Shader 与源码文件"
+                >
+                  <Layers size={11} />
+                  组件/源码 ({internalFiles.length})
+                </button>
+              )}
+            </div>
+
+            {showInternalFiles && internalFiles.length > 0 && (
+              <div className="pill-scroll internal-file-strip">
+                {internalFiles.map((f) => (
+                  <button
+                    key={f.relPath}
+                    type="button"
+                    className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
+                    onClick={() => setActiveRelPath(f.relPath)}
+                    title={`${f.role === 'source' ? '源码/配置' : '引擎组件'} · ${f.relPath} (${formatBytes(f.size)})`}
+                  >
+                    {f.role === 'source' ? <Code2 size={11} /> : <Layers size={11} />}
+                    {f.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* Scrollable Metadata & Notes */}
+      {/* Scrollable Metadata, Collections, Spec & Notes */}
       <div className="inspector-scroll">
         <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr', gap: 8 }}>
           <div className="field-block">
@@ -366,7 +556,68 @@ export const InspectorPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Compact Selected Tags + Expandable Tag Editor */}
+        {/* Collections / Project Pack Picker */}
+        <div className="field-block">
+          <div className="field-label">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <FolderKanban size={12} /> 所属合集 / 项目包
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+              onClick={() => setAddingCollection((v) => !v)}
+            >
+              <Plus size={11} /> 新建合集
+            </button>
+          </div>
+          {addingCollection && (
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                className="glass-input"
+                style={{ height: 28, padding: '0 9px', fontSize: 12 }}
+                placeholder="如：星界女武神 / 科幻枪械包..."
+                autoFocus
+                value={newCollectionVal}
+                onChange={(e) => setNewCollectionVal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void commitNewCollection();
+                  if (e.key === 'Escape') {
+                    setAddingCollection(false);
+                    setNewCollectionVal('');
+                  }
+                }}
+              />
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => void commitNewCollection()}>
+                加入
+              </button>
+            </div>
+          )}
+          <div className="chip-cloud" style={{ padding: 0 }}>
+            {allCollections.length === 0 && asset.collections.length === 0 ? (
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                暂未归入合集（可按游戏项目或素材套装归档）
+              </span>
+            ) : (
+              allCollections.map((col) => {
+                const on = asset.collections.includes(col);
+                return (
+                  <button
+                    key={col}
+                    type="button"
+                    className={`tag-chip ${on ? 'active' : ''}`}
+                    onClick={() => toggleTag('collections', col)}
+                  >
+                    <FolderKanban size={10.5} />
+                    {col}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Compact Selected Tags + Expandable Grouped Tag Editor */}
         <div className="field-block">
           <div className="field-label">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -410,20 +661,163 @@ export const InspectorPanel: React.FC<Props> = ({
               )}
             </div>
           ) : (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-                padding: 10,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                background: 'var(--glass-input-bg)',
-              }}
-            >
-              {renderTagPicker('内容用途', 'usageTags', allUsageTags)}
+            <div className="inspector-subcard">
+              {renderUsagePicker()}
               {renderTagPicker('美术风格', 'styleTags', allStyleTags)}
               {renderTagPicker('适用游戏类型', 'genreTags', allGenreTags)}
+            </div>
+          )}
+        </div>
+
+        {/* Structured Technical Spec & Source Project Link (AI Reference Boost!) */}
+        <div className="field-block">
+          <div className="field-label">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <SlidersHorizontal size={12} /> 技术规格与源工程（AI 复刻基准）
+            </span>
+            <div style={{ display: 'flex', gap: 5 }}>
+              {asset.sourceProjectPath && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                  onClick={() => onOpenLocal('source_project', asset.id)}
+                  title={`打开关联源工程：${asset.sourceProjectPath}`}
+                >
+                  <ExternalLink size={10.5} /> 源工程
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn btn-sm ${editingSpec ? 'btn-primary' : ''}`}
+                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                onClick={() => setEditingSpec((v) => !v)}
+              >
+                {editingSpec ? (
+                  <>
+                    <ChevronUp size={11} /> 收起
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown size={11} /> 编辑规格
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {!editingSpec ? (
+            <div className="chip-cloud" style={{ padding: 0 }}>
+              {specBadges.length === 0 && !asset.sourceProjectPath ? (
+                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  可记录基准尺寸、视角、朝向、描边与源工程路径，供 AI 精准复刻
+                </span>
+              ) : (
+                <>
+                  {specBadges.map((b) => (
+                    <span key={b} className="mini-tag" style={{ maxWidth: 'none' }}>
+                      {b}
+                    </span>
+                  ))}
+                  {asset.spec?.anchors && (
+                    <span className="mini-tag" style={{ maxWidth: 'none' }}>
+                      锚点: {asset.spec.anchors}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="inspector-subcard">
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="field-block">
+                  <div className="field-label">基准尺寸</div>
+                  <input
+                    className="glass-input"
+                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
+                    placeholder="如 64x32 / 831x1216"
+                    value={specDraft.baseSize || ''}
+                    onChange={(e) => setSpecDraft((s) => ({ ...s, baseSize: e.target.value }))}
+                  />
+                </div>
+                <div className="field-block">
+                  <div className="field-label">目标引擎</div>
+                  <input
+                    className="glass-input"
+                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
+                    placeholder="如 Godot 4 / Unity"
+                    value={specDraft.engineTarget || ''}
+                    onChange={(e) => setSpecDraft((s) => ({ ...s, engineTarget: e.target.value }))}
+                  />
+                </div>
+                <div className="field-block">
+                  <div className="field-label">视角</div>
+                  <input
+                    list="vault-spec-perspectives"
+                    className="glass-input"
+                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
+                    placeholder="如 横版侧面"
+                    value={specDraft.perspective || ''}
+                    onChange={(e) => setSpecDraft((s) => ({ ...s, perspective: e.target.value }))}
+                  />
+                  <datalist id="vault-spec-perspectives">
+                    {DEFAULT_PERSPECTIVES.map((p) => (
+                      <option key={p} value={p} />
+                    ))}
+                  </datalist>
+                </div>
+                <div className="field-block">
+                  <div className="field-label">朝向</div>
+                  <input
+                    list="vault-spec-facings"
+                    className="glass-input"
+                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
+                    placeholder="如 朝右"
+                    value={specDraft.facing || ''}
+                    onChange={(e) => setSpecDraft((s) => ({ ...s, facing: e.target.value }))}
+                  />
+                  <datalist id="vault-spec-facings">
+                    {DEFAULT_FACINGS.map((f) => (
+                      <option key={f} value={f} />
+                    ))}
+                  </datalist>
+                </div>
+                <div className="field-block">
+                  <div className="field-label">外描边规范</div>
+                  <input
+                    className="glass-input"
+                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
+                    placeholder="如 1px #101420"
+                    value={specDraft.outline || ''}
+                    onChange={(e) => setSpecDraft((s) => ({ ...s, outline: e.target.value }))}
+                  />
+                </div>
+                <div className="field-block">
+                  <div className="field-label">关键锚点</div>
+                  <input
+                    className="glass-input"
+                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
+                    placeholder="如 握把[18,19] 枪口[61,12]"
+                    value={specDraft.anchors || ''}
+                    onChange={(e) => setSpecDraft((s) => ({ ...s, anchors: e.target.value }))}
+                  />
+                </div>
+              </div>
+              <div className="field-block">
+                <div className="field-label">关联源开发工程路径（可选）</div>
+                <input
+                  className="glass-input"
+                  style={{ height: 29, padding: '0 8px', fontSize: 11.5, fontFamily: 'var(--font-mono)' }}
+                  placeholder="如 D:\Projects\astral-valkyrie-godot"
+                  value={sourceProjDraft}
+                  onChange={(e) => setSourceProjDraft(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveSpec}>
+                  保存规格
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -511,15 +905,7 @@ export const InspectorPanel: React.FC<Props> = ({
         </div>
 
         {asset.comfyPrompt && (
-          <div
-            className="field-block"
-            style={{
-              padding: 10,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              background: 'var(--glass-input-bg)',
-            }}
-          >
+          <div className="inspector-subcard">
             <div className="field-label">
               <span>自动提取的 ComfyUI 参数</span>
               <button
@@ -551,7 +937,9 @@ export const InspectorPanel: React.FC<Props> = ({
         )}
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 2 }}>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>体积 {formatBytes(asset.totalSize)}</span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            共 {asset.files.length} 个文件 · 体积 {formatBytes(asset.totalSize)}
+          </span>
           {!confirmDelete ? (
             <button
               type="button"
@@ -584,22 +972,36 @@ export const InspectorPanel: React.FC<Props> = ({
               style={{ flex: 1 }}
               onClick={() => void onAttachSingleRef(asset)}
             >
-              <Sparkles size={14} /> 设为本次对话 AI 参考
+              <Sparkles size={14} /> 设为 AI 参考
             </button>
             <button
               type="button"
               className={`btn btn-icon ${refPicked ? 'btn-primary' : ''}`}
               onClick={onToggleRef}
-              title={refPicked ? '移出多选参考栏' : '加入多选参考栏'}
+              title={refPicked ? '移出多选栏' : '加入多选（批量整理/多图参考）'}
             >
               {refPicked ? <Check size={14} /> : <Plus size={14} />}
             </button>
           </>
         ) : (
-          <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={() => void handleCopyReference()}>
-            <Copy size={14} /> 复制参考说明发给 AI
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ flex: 1 }}
+            onClick={() => void handleCopyReference()}
+          >
+            <Copy size={14} /> 复制参考发给 AI
           </button>
         )}
+        <button
+          type="button"
+          className="btn"
+          onClick={() => void handleExportClick()}
+          disabled={exporting}
+          title="一键导出引擎可用文件到 Godot / 游戏工程目录（自动跳过预览 HTML 与源码）"
+        >
+          <FolderOutput size={14} /> {exporting ? '导出中...' : '导出工程'}
+        </button>
         <button
           type="button"
           className="btn btn-icon"

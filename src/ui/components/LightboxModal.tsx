@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ExternalLink, File as FileIcon, FolderOpen, X } from 'lucide-react';
+import { Code2, ExternalLink, File as FileIcon, FolderOpen, Layers, X } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { getCategoryLabel } from '../../shared/taxonomy.js';
 import type { AssetItem, SpriteConfig } from '../../shared/types.js';
@@ -14,9 +14,13 @@ interface Props {
   initialRelPath?: string;
   previewBaseUrl: string;
   onClose: () => void;
-  onSaveSprite: (assetId: string, sprite: SpriteConfig) => void;
+  onSaveFileSprite: (assetId: string, relPath: string, sprite: SpriteConfig) => void;
   onGenerateBlendPreview: (assetId: string, blendRelPath: string) => Promise<void>;
-  onOpenLocal: (mode: 'folder' | 'default' | 'blender' | 'godot', assetId: string, relPath?: string) => void;
+  onOpenLocal: (
+    mode: 'folder' | 'default' | 'blender' | 'godot' | 'source_project',
+    assetId: string,
+    relPath?: string,
+  ) => void;
   onToast: (msg: string) => void;
 }
 
@@ -26,7 +30,7 @@ export const LightboxModal: React.FC<Props> = ({
   initialRelPath,
   previewBaseUrl,
   onClose,
-  onSaveSprite,
+  onSaveFileSprite,
   onGenerateBlendPreview,
   onOpenLocal,
   onToast,
@@ -34,9 +38,13 @@ export const LightboxModal: React.FC<Props> = ({
   const [activeRelPath, setActiveRelPath] = useState(
     initialRelPath || asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '',
   );
+  const [showInternalFiles, setShowInternalFiles] = useState(false);
 
   useEffect(() => {
-    setActiveRelPath(initialRelPath || asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '');
+    const nextRel = initialRelPath || asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '';
+    setActiveRelPath(nextRel);
+    const f = asset.files.find((x) => x.relPath === nextRel);
+    setShowInternalFiles(Boolean(f && f.role !== 'showcase'));
   }, [asset.id, initialRelPath]);
 
   useEffect(() => {
@@ -48,7 +56,17 @@ export const LightboxModal: React.FC<Props> = ({
   }, [onClose]);
 
   const activeFile = asset.files.find((f) => f.relPath === activeRelPath) || asset.files[0];
-  const extraImages = asset.files.filter((f) => f.kind === 'image' && f.ext !== '.gif').map((f) => f.relPath);
+  const showcaseFiles = asset.files.filter((f) => f.role === 'showcase');
+  const internalFiles = asset.files.filter((f) => f.role !== 'showcase');
+  const visiblePrimaryTabs = showcaseFiles.length > 0 ? showcaseFiles : asset.files;
+  const extraImages = showcaseFiles
+    .filter((f) => f.kind === 'image' && f.ext !== '.gif')
+    .map((f) => f.relPath);
+  const activeSpriteCfg =
+    (activeFile && asset.spriteMap?.[activeFile.relPath]) || {
+      ...asset.sprite,
+      enabled: false,
+    };
 
   return (
     <div className="lightbox-backdrop" onClick={onClose}>
@@ -61,7 +79,9 @@ export const LightboxModal: React.FC<Props> = ({
             <span className="mini-tag">{getCategoryLabel(asset.category)}</span>
             {activeFile && (
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                {activeFile.name} · {formatBytes(activeFile.size)}
+                {activeFile.name}
+                {activeFile.width && activeFile.height ? ` (${activeFile.width}×${activeFile.height})` : ''} ·{' '}
+                {formatBytes(activeFile.size)}
               </span>
             )}
           </div>
@@ -90,19 +110,46 @@ export const LightboxModal: React.FC<Props> = ({
         </div>
 
         <div className="lightbox-body">
-          {asset.files.length > 1 && (
-            <div className="pill-scroll" style={{ flexShrink: 0 }}>
-              {asset.files.map((f) => (
-                <button
-                  key={f.relPath}
-                  type="button"
-                  className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
-                  onClick={() => setActiveRelPath(f.relPath)}
-                >
-                  <FileIcon size={11} />
-                  {f.name}
-                </button>
-              ))}
+          {(visiblePrimaryTabs.length > 1 || internalFiles.length > 0) && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
+              <div className="pill-scroll">
+                {visiblePrimaryTabs.map((f) => (
+                  <button
+                    key={f.relPath}
+                    type="button"
+                    className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
+                    onClick={() => setActiveRelPath(f.relPath)}
+                  >
+                    <FileIcon size={11} />
+                    {f.name}
+                  </button>
+                ))}
+                {internalFiles.length > 0 && (
+                  <button
+                    type="button"
+                    className={`tag-chip tag-chip-muted ${showInternalFiles ? 'active' : ''}`}
+                    onClick={() => setShowInternalFiles((v) => !v)}
+                  >
+                    <Layers size={11} />
+                    组件/源码 ({internalFiles.length})
+                  </button>
+                )}
+              </div>
+              {showInternalFiles && internalFiles.length > 0 && (
+                <div className="pill-scroll internal-file-strip">
+                  {internalFiles.map((f) => (
+                    <button
+                      key={f.relPath}
+                      type="button"
+                      className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
+                      onClick={() => setActiveRelPath(f.relPath)}
+                    >
+                      {f.role === 'source' ? <Code2 size={11} /> : <Layers size={11} />}
+                      {f.name}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -121,10 +168,10 @@ export const LightboxModal: React.FC<Props> = ({
                 assetId={asset.id}
                 relPath={activeFile.relPath}
                 isPixelCategory={asset.category === 'pixel'}
-                sprite={asset.sprite}
+                sprite={activeSpriteCfg}
                 extraImageFiles={extraImages}
                 fullscreen
-                onSaveSprite={(s) => onSaveSprite(asset.id, s)}
+                onSaveSprite={(rel, s) => onSaveFileSprite(asset.id, rel, s)}
               />
             ) : activeFile ? (
               <MediaAndVfxViewer
