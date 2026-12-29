@@ -1,8 +1,8 @@
 {
   "name": "game-assets",
   "displayName": "游戏素材库",
-  "version": "1.0.0",
-  "description": "本地游戏素材库与直观预览工作台：支持像素序列帧播放、2D立绘/场景/物品与ComfyUI参数提取、Live2D、3D模型旋转预览（含Blender后台导出）、特效实时运行、音效试听与一键设为AI参考。",
+  "version": "1.1.0",
+  "description": "本地游戏素材库与直观预览工作台：支持合集与多维实时计数筛选、单文件级像素序列帧播放、成品/引擎组件标签分组、2D/Live2D/3D模型旋转预览、特效实时运行、一键导出到游戏工程与结构化 AI 参考。",
   "author": {
     "name": "exiz159",
     "url": "https://github.com/exiz159"

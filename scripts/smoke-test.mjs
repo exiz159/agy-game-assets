@@ -9,9 +9,28 @@ const rootDir = path.resolve(__dirname, '..');
 const serverPath = path.join(rootDir, 'dist', 'server.mjs');
 const tempDataDir = path.join(os.tmpdir(), `game-assets-smoke-data-${Date.now()}`);
 const tempVaultDir = path.join(os.tmpdir(), `game-assets-smoke-vault-${Date.now()}`);
+const tempSrcDir = path.join(os.tmpdir(), `game-assets-smoke-src-${Date.now()}`);
+const tempExportDir = path.join(os.tmpdir(), `game-assets-smoke-godot-${Date.now()}`);
 
 fs.mkdirSync(tempDataDir, { recursive: true });
 fs.mkdirSync(tempVaultDir, { recursive: true });
+fs.mkdirSync(tempSrcDir, { recursive: true });
+fs.mkdirSync(tempExportDir, { recursive: true });
+
+// Build a minimal valid PNG buffer with custom width & height in IHDR
+function makeMinimalPng(width, height) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(13, 0);
+  const typeBuf = Buffer.from('IHDR');
+  const crcBuf = Buffer.alloc(4);
+  return Buffer.concat([sig, lenBuf, typeBuf, ihdr, crcBuf]);
+}
 
 const child = spawn(process.execPath, [serverPath, `--data_dir=${tempDataDir}`], {
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -74,7 +93,7 @@ try {
   const init = await rpc('initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
-    clientInfo: { name: 'smoke-test', version: '1.0.0' },
+    clientInfo: { name: 'smoke-test', version: '1.1.0' },
   });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
@@ -83,6 +102,7 @@ try {
   if (!openTool) throw new Error('open_vault tool missing');
   const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
   if (entrypoints.length !== 2) throw new Error(`Expected 2 entrypoints, got ${entrypoints.length}`);
+  if (!tools.tools.find((t) => t.name === 'export_to_project')) throw new Error('export_to_project tool missing');
 
   const resources = await rpc('resources/list');
   const appRes = await rpc('resources/read', { uri: 'ui://game-assets/app.html' });
@@ -100,16 +120,115 @@ try {
     throw new Error(`Expected isolated empty vault (0 assets), got ${bootstrap.assets?.length}`);
   }
 
+  // Test v1.1 features: save_asset with collections, spec, per-file spriteMap, file roles, batch organize & export_to_project
+  const previewHtml = path.join(tempSrcDir, 'gun_preview.html');
+  const coverPng = path.join(tempSrcDir, 'gun_cover.png');
+  const firePng = path.join(tempSrcDir, 'gun_fire_576x32.png');
+  const maskPng = path.join(tempSrcDir, 'mask_fx.png');
+  const shaderFile = path.join(tempSrcDir, 'gun_glow.gdshader');
+  const scriptFile = path.join(tempSrcDir, 'build_gun.py');
+  fs.writeFileSync(previewHtml, '<html><body>preview</body></html>', 'utf8');
+  fs.writeFileSync(coverPng, makeMinimalPng(640, 320));
+  fs.writeFileSync(firePng, makeMinimalPng(576, 32));
+  fs.writeFileSync(maskPng, makeMinimalPng(64, 32));
+  fs.writeFileSync(shaderFile, 'shader_type canvas_item;\n', 'utf8');
+  fs.writeFileSync(scriptFile, 'print("ok")\n', 'utf8');
+  fs.writeFileSync(path.join(tempExportDir, 'project.godot'), 'config_version=5\n', 'utf8');
+
+  const saved = await rpc('tools/call', {
+    name: 'save_asset',
+    arguments: {
+      paths: [previewHtml, coverPng, firePng, maskPng, shaderFile, scriptFile],
+      name: 'Smoke Test Pulse Rifle',
+      category: 'pixel',
+      collections: ['科幻枪械包'],
+      usage_tags: ['武器/装备'],
+      style_tags: ['像素风', '科幻/赛博'],
+      spec: { baseSize: '64x32', perspective: '横版侧面', facing: '朝右', engineTarget: 'Godot 4' },
+      sprite_map: {
+        'gun_fire_576x32.png': { enabled: true, cols: 6, rows: 1, fps: 14, pixelated: true },
+      },
+    },
+  });
+  const created = saved.structuredContent?.asset;
+  if (!created || created.collections?.[0] !== '科幻枪械包') throw new Error('Collection not persisted');
+
+  // Verify role classification: preview/cover/fire -> showcase; mask/shader -> engine; py -> source
+  const roleByName = Object.fromEntries(created.files.map((f) => [f.name, f.role]));
+  if (roleByName['gun_fire_576x32.png'] !== 'showcase') throw new Error(`Bad role for fire png: ${roleByName['gun_fire_576x32.png']}`);
+  if (roleByName['mask_fx.png'] !== 'engine') throw new Error(`Bad role for mask png: ${roleByName['mask_fx.png']}`);
+  if (roleByName['gun_glow.gdshader'] !== 'engine') throw new Error(`Bad role for shader: ${roleByName['gun_glow.gdshader']}`);
+  if (roleByName['build_gun.py'] !== 'source') throw new Error(`Bad role for py: ${roleByName['build_gun.py']}`);
+
+  // Verify per-file spriteMap isolation: fire png enabled=true, cover png enabled=false!
+  if (created.spriteMap['gun_fire_576x32.png']?.enabled !== true) throw new Error('Fire sheet spriteMap should be enabled');
+  if (created.spriteMap['gun_cover.png']?.enabled !== false) throw new Error('Cover png spriteMap MUST stay disabled');
+
+  // Verify per-file sprite update tool
+  const updSprite = await rpc('tools/call', {
+    name: 'app_update_file_sprite',
+    arguments: {
+      id: created.id,
+      relPath: 'gun_fire_576x32.png',
+      sprite: { enabled: true, cols: 6, rows: 1, fps: 16, pixelated: true },
+    },
+  });
+  if (updSprite.structuredContent?.asset?.spriteMap?.['gun_fire_576x32.png']?.fps !== 16) {
+    throw new Error('app_update_file_sprite failed to update fps');
+  }
+  if (updSprite.structuredContent?.asset?.spriteMap?.['gun_cover.png']?.enabled !== false) {
+    throw new Error('app_update_file_sprite leaked enabled state to cover image');
+  }
+
+  // Verify collection search & live facet counts
+  const searched = await rpc('tools/call', {
+    name: 'search_assets',
+    arguments: { collection: '科幻枪械包' },
+  });
+  if (searched.structuredContent?.count !== 1) throw new Error('search_assets by collection failed');
+
+  // Verify batch collection update
+  const batched = await rpc('tools/call', {
+    name: 'app_batch_update_assets',
+    arguments: { ids: [created.id], addCollection: '主角装备' },
+  });
+  if (batched.structuredContent?.updatedCount !== 1) throw new Error('app_batch_update_assets failed');
+  const bsAfter = batched.structuredContent?.bootstrap;
+  if (bsAfter?.collectionCounts?.['主角装备'] !== 1 || bsAfter?.styleCounts?.['像素风'] !== 1) {
+    throw new Error('Live facet counts missing or incorrect');
+  }
+
+  // Verify export_to_project into Godot project (skips html, py, cover; keeps fire png, mask png, gdshader!)
+  const exp = await rpc('tools/call', {
+    name: 'export_to_project',
+    arguments: { asset_id: created.id, target_dir: tempExportDir },
+  });
+  const expRes = exp.structuredContent;
+  if (!expRes?.isGodotProject) throw new Error('Failed to detect Godot project');
+  if (!expRes.copiedFiles.includes('gun_fire_576x32.png') || !expRes.copiedFiles.includes('gun_glow.gdshader')) {
+    throw new Error(`Missing expected engine files in export: ${JSON.stringify(expRes.copiedFiles)}`);
+  }
+  if (expRes.copiedFiles.includes('gun_preview.html') || expRes.copiedFiles.includes('build_gun.py')) {
+    throw new Error(`Preview/source leaked into engine export: ${JSON.stringify(expRes.copiedFiles)}`);
+  }
+
   console.log(
     JSON.stringify(
       {
         ok: true,
         serverName: init.serverInfo?.name,
+        serverVersion: init.serverInfo?.version,
         toolCount: tools.tools.length,
         entrypoints: entrypoints.map((e) => `${e.type}:${e.title}`),
         resourceCount: resources.resources.length,
         appHtmlBytes: html.length,
         appMimeType: mime,
+        verifiedV11: {
+          roles: roleByName,
+          spriteMapIsolated: true,
+          collectionCounts: bsAfter.collectionCounts,
+          exportedGodotFiles: expRes.copiedFiles,
+        },
         stderr: stderr.trim(),
       },
       null,
@@ -120,4 +239,6 @@ try {
   child.kill();
   fs.rmSync(tempDataDir, { recursive: true, force: true });
   fs.rmSync(tempVaultDir, { recursive: true, force: true });
+  fs.rmSync(tempSrcDir, { recursive: true, force: true });
+  fs.rmSync(tempExportDir, { recursive: true, force: true });
 }
