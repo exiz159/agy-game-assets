@@ -97,7 +97,7 @@ const previewHttp = new LocalPreviewServer(vault);
 
 const server = new McpServer({
   name: 'game-assets',
-  version: '1.2.0',
+  version: '1.2.1',
 });
 
 // --- UI Resources ---

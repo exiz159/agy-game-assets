@@ -14,7 +14,7 @@ export interface HostCaps {
 }
 
 export function createVaultApp() {
-  return new App({ name: '游戏素材库', version: '1.2.0' }, {});
+  return new App({ name: '游戏素材库', version: '1.2.1' }, {});
 }
 
 export function syncHostTheme(app: App, override: 'auto' | 'dark' | 'light' = 'auto') {

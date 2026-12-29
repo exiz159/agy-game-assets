@@ -162,7 +162,7 @@ function sanitizeSlug(raw: string): string {
   return cleaned.slice(0, 64) || `asset_${Date.now()}`;
 }
 
-export function defaultSpriteConfig(partial?: Partial<SpriteConfig>): SpriteConfig {
+export function defaultSpriteConfig(partial?: Partial<SpriteConfig>, defaultPixelated = true): SpriteConfig {
   return {
     enabled: Boolean(partial?.enabled),
     cols: Math.max(1, Math.min(64, Number(partial?.cols) || 4)),
@@ -170,7 +170,7 @@ export function defaultSpriteConfig(partial?: Partial<SpriteConfig>): SpriteConf
     frameCount: Math.max(0, Number(partial?.frameCount) || 0),
     fps: Math.max(1, Math.min(60, Number(partial?.fps) || 8)),
     scale: Math.max(1, Math.min(12, Number(partial?.scale) || 4)),
-    pixelated: partial?.pixelated !== undefined ? Boolean(partial.pixelated) : true,
+    pixelated: partial?.pixelated !== undefined ? Boolean(partial.pixelated) : defaultPixelated,
     frameFiles: Array.isArray(partial?.frameFiles) ? partial.frameFiles : undefined,
   };
 }
@@ -341,23 +341,28 @@ function buildPerFileSpriteMap(
 
   for (const f of files) {
     if (f.kind !== 'image') continue;
+    // Only default to nearest-neighbor pixelated rendering for pixel/vfx or tiny <=128px sprites,
+    // NEVER crush HD 2D illustrations or Live2D portraits with jagged pixelated downsampling!
+    const fileDefaultPixelated =
+      isPixelLike || Boolean(f.width && f.height && Math.max(f.width, f.height) <= 128);
 
     // 1. Explicit per-file configuration always wins
     if (rawMap && rawMap[f.relPath]) {
-      out[f.relPath] = defaultSpriteConfig({
-        pixelated: legacySprite.pixelated ?? isPixelLike,
-        ...rawMap[f.relPath],
-      });
+      out[f.relPath] = defaultSpriteConfig(rawMap[f.relPath], fileDefaultPixelated);
       continue;
     }
 
     // 2. Never auto-slice GIFs, cover/preview images, or engine masks
     if (f.ext === '.gif' || f.role !== 'showcase' || COVER_OR_STATIC_RE.test(f.name)) {
-      out[f.relPath] = defaultSpriteConfig({
-        ...legacySprite,
-        enabled: false,
-        frameFiles: undefined,
-      });
+      out[f.relPath] = defaultSpriteConfig(
+        {
+          ...legacySprite,
+          enabled: false,
+          pixelated: fileDefaultPixelated,
+          frameFiles: undefined,
+        },
+        fileDefaultPixelated,
+      );
       continue;
     }
 
@@ -412,12 +417,16 @@ function buildPerFileSpriteMap(
       }
     }
 
-    // 6. Default: clean static image (zero accidental slicing!)
-    out[f.relPath] = defaultSpriteConfig({
-      ...legacySprite,
-      enabled: false,
-      frameFiles: undefined,
-    });
+    // 6. Default: clean static image (zero accidental slicing or jagged pixelation!)
+    out[f.relPath] = defaultSpriteConfig(
+      {
+        ...legacySprite,
+        enabled: false,
+        pixelated: fileDefaultPixelated,
+        frameFiles: undefined,
+      },
+      fileDefaultPixelated,
+    );
   }
 
   return out;
@@ -488,7 +497,8 @@ function inferDefaults(
     else if (hasKind('html') || hasKind('code')) sourceTool = '程序代码';
   }
 
-  const sprite = defaultSpriteConfig(existingMeta.sprite);
+  const isPixelLike = category === 'pixel' || category === 'vfx';
+  const sprite = defaultSpriteConfig(existingMeta.sprite, isPixelLike);
   const spriteMap = buildPerFileSpriteMap(files, category, sprite, existingMeta.spriteMap);
 
   const collections = Array.isArray(existingMeta.collections)

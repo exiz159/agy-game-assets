@@ -92,9 +92,16 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   const [bakingBlend, setBakingBlend] = useState(false);
 
   // Universal stage zoom/pan for HTML iframes & Videos (works even on legacy HTML previews without built-in zoom!)
+  // Supports TWO crisp modes for HTML previews:
+  // 1) Native HD Camera Zoom (if iframe announces `vault:native-zoom-ready`, e.g. Live2D WebGL2 players):
+  //    iframe stays 1:1 native resolution and receives `{ type: 'vault:set-view', zoom, resetPan }` directly!
+  // 2) Generic Responsive HD Zoom (for all other HTML previews):
+  //    zoom > 1 resizes the iframe layout box to (stageZoom*100)% instead of CSS transform:scale(),
+  //    so WebGL/Canvas2D/SVG re-render at TRUE HD resolution with ZERO blurry bitmap stretching!
   const [stageZoom, setStageZoom] = useState(1);
   const [stagePan, setStagePan] = useState({ x: 0, y: 0 });
   const [panMode, setPanMode] = useState(false);
+  const [nativeHtmlZoom, setNativeHtmlZoom] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [codeFontSize, setCodeFontSize] = useState(12);
 
@@ -124,6 +131,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     setStageZoom(1);
     setStagePan({ x: 0, y: 0 });
     setPanMode(false);
+    setNativeHtmlZoom(false);
 
     if (activeFile.kind === 'html') {
       const base = buildPreviewHttpUrl(previewBaseUrl, asset.id, activeFile.relPath);
@@ -202,19 +210,47 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     }
   }, [app, asset.id, activeFile.relPath, activeFile.kind, previewBaseUrl]);
 
+  // Sync native HD camera zoom into iframes that support `vault:set-view`
+  const postNativeView = (zoomVal: number, resetPan = false) => {
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'vault:set-view', zoom: zoomVal, resetPan },
+        '*',
+      );
+    } catch {
+      // ignore
+    }
+  };
+
   // Unified mouse-wheel zoom across HTML iframes (via injected postMessage bridge),
   // HTML pan overlay, Video stage, and Ctrl+Wheel on Code previews!
   useEffect(() => {
     if (activeFile.kind !== 'html') return;
     const onMessage = (e: MessageEvent) => {
-      if (!e.data || e.data.type !== 'vault:iframe-wheel') return;
-      if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return;
+      if (!e.data || !iframeRef.current || e.source !== iframeRef.current.contentWindow) return;
+      if (e.data.type === 'vault:native-zoom-ready') {
+        setNativeHtmlZoom(true);
+        setPanMode(false);
+        if (typeof e.data.zoom === 'number' && Number.isFinite(e.data.zoom)) {
+          setStageZoom(clampSnapZoom(e.data.zoom));
+        }
+        return;
+      }
+      if (e.data.type === 'vault:view-changed' && typeof e.data.zoom === 'number') {
+        setStageZoom(clampSnapZoom(e.data.zoom));
+        return;
+      }
+      if (e.data.type !== 'vault:iframe-wheel') return;
       const deltaY = Number(e.data.deltaY) || 0;
       if (deltaY === 0) return;
       const factor = deltaY < 0 ? 1.15 : 1 / 1.15;
       setStageZoom((z) => {
         const next = clampSnapZoom(z * factor);
-        if (next > 1) {
+        if (nativeHtmlZoom) {
+          postNativeView(next, next <= 1);
+          setStagePan({ x: 0, y: 0 });
+          setPanMode(false);
+        } else if (next > 1) {
           setPanMode(true);
         } else {
           setStagePan({ x: 0, y: 0 });
@@ -225,7 +261,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [activeFile.kind]);
+  }, [activeFile.kind, nativeHtmlZoom]);
 
   useEffect(() => {
     const el: HTMLElement | null =
@@ -264,6 +300,12 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   const applyStageZoom = (nextRaw: number) => {
     const next = clampSnapZoom(nextRaw);
     setStageZoom(next);
+    if (activeFile.kind === 'html' && nativeHtmlZoom) {
+      postNativeView(next, next <= 1);
+      setStagePan({ x: 0, y: 0 });
+      setPanMode(false);
+      return;
+    }
     if (next > 1) {
       setPanMode(true);
     } else {
@@ -276,6 +318,9 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     setStageZoom(1);
     setStagePan({ x: 0, y: 0 });
     setPanMode(false);
+    if (activeFile.kind === 'html' && nativeHtmlZoom) {
+      postNativeView(1, true);
+    }
   };
 
   const onPanPointerDown = (e: React.PointerEvent) => {
@@ -311,9 +356,12 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   };
 
   if (activeFile.kind === 'html') {
-    // When zoomed out (<1), enlarge iframe virtual layout dimensions (100%/z) then scale down by z,
-    // so cramped HTML toolbars unwrap cleanly and give the canvas much more breathing room!
-    const isZoomOut = stageZoom < 0.999;
+    // 1. Native HD Zoom (e.g. Live2D WebGL2): keep iframe 1:1 native resolution (ZERO CSS stretch!).
+    // 2. Generic HTML zoom < 1: enlarge virtual layout box (100%/z) and scale down cleanly to unwrap cramped HUDs.
+    // 3. Generic HTML zoom > 1: resize the iframe box to (z * 100)% WITHOUT CSS transform:scale(),
+    //    forcing Canvas/WebGL/SVG inside to re-render at TRUE HD resolution instead of stretching a blurry bitmap!
+    const isZoomOut = !nativeHtmlZoom && stageZoom < 0.999;
+    const isZoomInGeneric = !nativeHtmlZoom && stageZoom > 1.001;
     const iframeStyle: React.CSSProperties = isZoomOut
       ? {
           position: 'absolute',
@@ -326,19 +374,25 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           border: 'none',
           background: '#070b14',
         }
-      : {
-          width: '100%',
-          height: '100%',
-          transform:
-            stageZoom !== 1 || stagePan.x !== 0 || stagePan.y !== 0
-              ? `translate(${Math.round(stagePan.x)}px, ${Math.round(stagePan.y)}px) scale(${stageZoom})`
-              : undefined,
-          transformOrigin: 'center center',
-          border: 'none',
-          background: '#070b14',
-        };
+      : isZoomInGeneric
+        ? {
+            position: 'absolute',
+            top: '50%',
+            left: '50%',
+            width: `${(stageZoom * 100).toFixed(1)}%`,
+            height: `${(stageZoom * 100).toFixed(1)}%`,
+            transform: `translate(calc(-50% + ${Math.round(stagePan.x)}px), calc(-50% + ${Math.round(stagePan.y)}px))`,
+            border: 'none',
+            background: '#070b14',
+          }
+        : {
+            width: '100%',
+            height: '100%',
+            border: 'none',
+            background: '#070b14',
+          };
 
-    const showPanCapture = panMode && stageZoom > 1;
+    const showPanCapture = !nativeHtmlZoom && panMode && stageZoom > 1;
 
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
@@ -388,7 +442,13 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           {stageZoom !== 1 && (
             <div className="stage-info-pill">
               {Math.round(stageZoom * 100)}%
-              {stageZoom < 1 ? ' · 宽视野适配' : showPanCapture ? ' · 拖拽平移 / 滚轮缩放' : ' · 页面交互中'}
+              {nativeHtmlZoom
+                ? ' · 高清镜头缩放（页内左键拖拽平移）'
+                : stageZoom < 1
+                  ? ' · 宽视野适配'
+                  : showPanCapture
+                    ? ' · 高清缩放 / 拖拽平移'
+                    : ' · 页面交互中'}
             </div>
           )}
 
@@ -426,15 +486,17 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
             >
               <ZoomIn size={12} />
             </button>
-            <button
-              type="button"
-              className={`btn btn-sm ${Math.abs(stageZoom - 0.72) < 0.04 ? 'btn-primary' : ''}`}
-              onClick={() => (Math.abs(stageZoom - 0.72) < 0.04 ? resetStageView() : applyStageZoom(0.72))}
-              title="缩放到 72% 宽视野，防止狭小预览窗内底部控制栏遮挡素材"
-            >
-              宽视野
-            </button>
-            {stageZoom > 1 && (
+            {!nativeHtmlZoom && (
+              <button
+                type="button"
+                className={`btn btn-sm ${Math.abs(stageZoom - 0.72) < 0.04 ? 'btn-primary' : ''}`}
+                onClick={() => (Math.abs(stageZoom - 0.72) < 0.04 ? resetStageView() : applyStageZoom(0.72))}
+                title="缩放到 72% 宽视野，防止狭小预览窗内底部控制栏遮挡素材"
+              >
+                宽视野
+              </button>
+            )}
+            {!nativeHtmlZoom && stageZoom > 1 && (
               <button
                 type="button"
                 className={`btn btn-sm ${panMode ? 'btn-primary' : ''}`}
