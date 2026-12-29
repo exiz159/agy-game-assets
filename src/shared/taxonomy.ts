@@ -1,4 +1,4 @@
-import type { AssetCategory } from './types.js';
+import type { AssetCategory, FileRole } from './types.js';
 
 export interface CategoryDef {
   id: AssetCategory;
@@ -10,7 +10,7 @@ export interface CategoryDef {
 export const CATEGORIES: CategoryDef[] = [
   { id: 'pixel', label: '像素 / 序列帧', shortLabel: '像素', hint: '像素角色、像素物品、瓦片、序列帧动画' },
   { id: 'image2d', label: '2D 图片', shortLabel: '2D图', hint: '角色立绘、场景背景、物品道具、图标、ComfyUI精选图' },
-  { id: 'live2d', label: 'Live2D / 骨骼', shortLabel: 'Live2D', hint: 'Live2D 模型、Spine 与 2D 骨骼角色' },
+  { id: 'live2d', label: 'Live2D / 骨骼', shortLabel: '骨骼', hint: 'Live2D 模型、Spine 与 2D 骨骼角色' },
   { id: 'model3d', label: '3D 模型', shortLabel: '3D', hint: 'Blender 建模、GLB / GLTF / OBJ / STL 资产' },
   { id: 'vfx', label: '特效 / Shader', shortLabel: '特效', hint: '刀光、粒子、火焰、法术、Shader 与网页动效' },
   { id: 'audio', label: '音效 / 音乐', shortLabel: '音效', hint: '打击音效、环境雨风声、BGM 背景音乐' },
@@ -18,9 +18,24 @@ export const CATEGORIES: CategoryDef[] = [
   { id: 'other', label: '玩法 / 代码 / 其他', shortLabel: '其他', hint: 'Godot 场景、网页小玩法、手感脚本、色板或任意资源' },
 ];
 
+export interface UsageGroupDef {
+  id: string;
+  label: string;
+  tags: string[];
+}
+
+export const USAGE_GROUPS: UsageGroupDef[] = [
+  { id: 'actor', label: '角色与生物', tags: ['角色立绘', '角色', '动态待机', '敌人/Boss', '序列帧'] },
+  { id: 'item', label: '武器与道具', tags: ['武器/装备', '物品/道具', '图标'] },
+  { id: 'world', label: '场景与建筑', tags: ['场景/背景', '建筑/地形', '瓦片集'] },
+  { id: 'fx', label: '特效与氛围', tags: ['攻击/刀光', '特效/弹幕', '法术/元素', '环境氛围'] },
+  { id: 'ref', label: '界面与参考', tags: ['色板/参考'] },
+];
+
 export const DEFAULT_USAGE_TAGS: string[] = [
   '角色立绘',
   '角色',
+  '动态待机',
   '序列帧',
   '场景/背景',
   '物品/道具',
@@ -30,6 +45,7 @@ export const DEFAULT_USAGE_TAGS: string[] = [
   '敌人/Boss',
   '图标',
   '攻击/刀光',
+  '特效/弹幕',
   '法术/元素',
   '环境氛围',
   '色板/参考',
@@ -46,6 +62,7 @@ export const DEFAULT_STYLE_TAGS: string[] = [
   '写实',
   '科幻/赛博',
   '奇幻/中世纪',
+  '奇幻/星界',
   '极简几何',
   '暗黑/哥特',
   '治愈/清新',
@@ -56,6 +73,7 @@ export const DEFAULT_GENRE_TAGS: string[] = [
   '俯视角/地牢',
   'RPG / Galgame',
   '肉鸽/弹幕',
+  '射击/Roguelike',
   '模拟经营/建造',
   '3D 动作/探索',
   '射击/战车',
@@ -70,10 +88,34 @@ export const DEFAULT_SOURCE_TOOLS: string[] = [
   'AI 生成',
   'Live2D',
   'Godot',
+  'WebGL2 / Godot Shader',
   '程序代码',
   '手绘',
   '外部资源',
 ];
+
+export const DEFAULT_PERSPECTIVES: string[] = [
+  '横版侧面',
+  '45°俯视角',
+  '顶视角',
+  '3/4侧视图',
+  '正视图',
+  '自由3D',
+];
+
+export const DEFAULT_FACINGS: string[] = [
+  '朝右',
+  '朝左',
+  '正面',
+  '多朝向',
+  '对称/无朝向',
+];
+
+export const FILE_ROLE_LABELS: Record<FileRole, string> = {
+  showcase: '成品与预览',
+  engine: '引擎组件 / 贴图',
+  source: '源码 / 配置',
+};
 
 export function getCategoryLabel(cat: AssetCategory): string {
   return CATEGORIES.find((c) => c.id === cat)?.label ?? '其他';

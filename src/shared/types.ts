@@ -19,12 +19,17 @@ export type FileKind =
   | 'live2d'
   | 'other';
 
+export type FileRole = 'showcase' | 'engine' | 'source';
+
 export interface AssetFileInfo {
   name: string;
   relPath: string;
   ext: string;
   size: number;
   kind: FileKind;
+  role: FileRole;
+  width?: number;
+  height?: number;
 }
 
 export interface SpriteConfig {
@@ -38,9 +43,19 @@ export interface SpriteConfig {
   frameFiles?: string[];
 }
 
+export interface AssetSpec {
+  baseSize?: string;
+  perspective?: string;
+  facing?: string;
+  outline?: string;
+  anchors?: string;
+  engineTarget?: string;
+}
+
 export interface AssetMetaDisk {
   name?: string;
   category?: AssetCategory;
+  collections?: string[];
   usageTags?: string[];
   styleTags?: string[];
   genreTags?: string[];
@@ -52,6 +67,10 @@ export interface AssetMetaDisk {
   previewFile?: string;
   preview3dFile?: string;
   sprite?: Partial<SpriteConfig>;
+  spriteMap?: Record<string, Partial<SpriteConfig>>;
+  fileRoles?: Record<string, FileRole>;
+  spec?: AssetSpec;
+  sourceProjectPath?: string;
   comfyPrompt?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -61,6 +80,7 @@ export interface AssetItem {
   id: string;
   name: string;
   category: AssetCategory;
+  collections: string[];
   usageTags: string[];
   styleTags: string[];
   genreTags: string[];
@@ -73,6 +93,9 @@ export interface AssetItem {
   preview3dFile: string;
   files: AssetFileInfo[];
   sprite: SpriteConfig;
+  spriteMap: Record<string, SpriteConfig>;
+  spec: AssetSpec;
+  sourceProjectPath: string;
   comfyPrompt: string;
   folderPath: string;
   isLooseFile: boolean;
@@ -83,6 +106,7 @@ export interface AssetItem {
 }
 
 export interface CustomTaxonomy {
+  collections: string[];
   usageTags: string[];
   styleTags: string[];
   genreTags: string[];
@@ -101,17 +125,24 @@ export interface VaultBootstrap {
   settings: VaultSettings;
   previewBaseUrl: string;
   assets: AssetItem[];
+  allCollections: string[];
   allUsageTags: string[];
   allStyleTags: string[];
   allGenreTags: string[];
   allSourceTools: string[];
   categoryCounts: Record<string, number>;
+  collectionCounts: Record<string, number>;
+  usageCounts: Record<string, number>;
+  styleCounts: Record<string, number>;
+  genreCounts: Record<string, number>;
+  sourceCounts: Record<string, number>;
 }
 
 export interface AppPayload {
   viewMode: 'vault' | 'card';
   initialQuery?: string;
   initialCategory?: AssetCategory | 'all';
+  initialCollection?: string;
   selectedAssetId?: string;
   cardTitle?: string;
   cardSubtitle?: string;

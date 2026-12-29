@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import type { AssetFileInfo, AssetSpec, SpriteConfig } from '../shared/types.js';
 import { AssetVault, getMimeType } from './vault.js';
 
 export const PREVIEW_PORT = 47892;
@@ -87,7 +88,6 @@ export class LocalPreviewServer {
 
     await new Promise<void>((resolve) => {
       srv.once('error', () => {
-        // Port may already be served by another active instance of this plugin
         const probe = http.get(`http://127.0.0.1:${PREVIEW_PORT}/health`, (r) => {
           this.boundUrl = r.statusCode === 200 ? `http://127.0.0.1:${PREVIEW_PORT}` : '';
           r.resume();
@@ -142,6 +142,7 @@ export function formatAssetReferenceMarkdown(
   assets: Array<{
     name: string;
     category: string;
+    collections: string[];
     usageTags: string[];
     styleTags: string[];
     genreTags: string[];
@@ -152,8 +153,11 @@ export function formatAssetReferenceMarkdown(
     folderPath: string;
     primaryFile: string;
     preview3dFile: string;
-    files: Array<{ relPath: string; kind: string }>;
-    sprite: { enabled: boolean; cols: number; rows: number; fps: number };
+    files: AssetFileInfo[];
+    sprite: SpriteConfig;
+    spriteMap: Record<string, SpriteConfig>;
+    spec: AssetSpec;
+    sourceProjectPath: string;
   }>,
 ): string {
   return assets
@@ -163,17 +167,43 @@ export function formatAssetReferenceMarkdown(
         `- 路径：\`${path.join(a.folderPath, a.primaryFile || '')}\`（目录：\`${a.folderPath}\`）`,
         `- 分类：${a.category}${a.sourceTool ? ` ｜ 来源工具：${a.sourceTool}` : ''}`,
       ];
+      if (a.collections.length > 0) lines.push(`- 所属合集：${a.collections.join('、')}`);
+      if (a.sourceProjectPath) lines.push(`- 关联源工程：\`${a.sourceProjectPath}\``);
       if (a.usageTags.length > 0) lines.push(`- 内容用途：${a.usageTags.join('、')}`);
       if (a.styleTags.length > 0) lines.push(`- 美术风格：${a.styleTags.join('、')}`);
       if (a.genreTags.length > 0) lines.push(`- 适用游戏：${a.genreTags.join('、')}`);
-      if (a.sprite.enabled) {
+
+      const specParts: string[] = [];
+      if (a.spec.baseSize) specParts.push(`基准尺寸 ${a.spec.baseSize}`);
+      if (a.spec.perspective) specParts.push(`视角 ${a.spec.perspective}`);
+      if (a.spec.facing) specParts.push(`朝向 ${a.spec.facing}`);
+      if (a.spec.outline) specParts.push(`描边 ${a.spec.outline}`);
+      if (a.spec.anchors) specParts.push(`锚点 ${a.spec.anchors}`);
+      if (a.spec.engineTarget) specParts.push(`目标引擎 ${a.spec.engineTarget}`);
+      if (specParts.length > 0) lines.push(`- 技术规格：${specParts.join(' ｜ ')}`);
+
+      const activeSheets = Object.entries(a.spriteMap || {})
+        .filter(([, cfg]) => cfg.enabled)
+        .map(([rel, cfg]) => `${rel} (${cfg.cols}×${cfg.rows} @ ${cfg.fps} FPS)`);
+      if (activeSheets.length > 0) {
+        lines.push(`- 序列帧配置：${activeSheets.join('；')}`);
+      } else if (a.sprite.enabled) {
         lines.push(`- 序列帧设置：${a.sprite.cols} 列 × ${a.sprite.rows} 行，${a.sprite.fps} FPS`);
       }
+
       if (a.palette.length > 0) lines.push(`- 调色板：${a.palette.join(', ')}`);
       if (a.notes.trim()) lines.push(`- 制作说明：\n${a.notes.trim()}`);
       if (a.comfyPrompt.trim()) lines.push(`- ComfyUI 参数记录：\n${a.comfyPrompt.trim()}`);
-      if (a.files.length > 1) {
-        lines.push(`- 包含文件：${a.files.slice(0, 12).map((f) => f.relPath).join(', ')}`);
+
+      if (a.files.length > 0) {
+        const fmt = (f: AssetFileInfo) =>
+          f.width && f.height ? `${f.relPath} (${f.width}×${f.height})` : f.relPath;
+        const showcase = a.files.filter((f) => f.role === 'showcase');
+        const engine = a.files.filter((f) => f.role === 'engine');
+        const source = a.files.filter((f) => f.role === 'source');
+        if (showcase.length > 0) lines.push(`- 成品与预览文件：${showcase.map(fmt).join(', ')}`);
+        if (engine.length > 0) lines.push(`- 引擎组件/贴图：${engine.map(fmt).join(', ')}`);
+        if (source.length > 0) lines.push(`- 源码/配置：${source.map(fmt).join(', ')}`);
       }
       return lines.join('\n');
     })

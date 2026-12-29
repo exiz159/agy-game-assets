@@ -26,6 +26,27 @@ const APP_ONLY_META = {
 };
 
 const CATEGORY_ENUM = z.enum(['pixel', 'image2d', 'live2d', 'model3d', 'vfx', 'audio', 'ui', 'other']);
+const FILE_ROLE_ENUM = z.enum(['showcase', 'engine', 'source']);
+
+const SPRITE_PATCH_SCHEMA = z.object({
+  enabled: z.boolean().optional(),
+  cols: z.number().optional(),
+  rows: z.number().optional(),
+  frameCount: z.number().optional(),
+  fps: z.number().optional(),
+  scale: z.number().optional(),
+  pixelated: z.boolean().optional(),
+  frameFiles: z.array(z.string()).optional(),
+});
+
+const SPEC_SCHEMA = z.object({
+  baseSize: z.string().optional(),
+  perspective: z.string().optional(),
+  facing: z.string().optional(),
+  outline: z.string().optional(),
+  anchors: z.string().optional(),
+  engineTarget: z.string().optional(),
+});
 
 function parseDataDirArg(): string | undefined {
   for (const arg of process.argv.slice(2)) {
@@ -76,7 +97,7 @@ const previewHttp = new LocalPreviewServer(vault);
 
 const server = new McpServer({
   name: 'game-assets',
-  version: '1.0.0',
+  version: '1.1.0',
 });
 
 // --- UI Resources ---
@@ -86,7 +107,8 @@ registerAppResource(
   '游戏素材库工作台',
   VAULT_URI,
   {
-    description: '本地游戏素材库主界面（支持侧边栏与左侧全屏浏览、像素序列帧、3D旋转预览、特效播放与设为AI参考）。',
+    description:
+      '本地游戏素材库主界面（支持合集/多维组合筛选、单文件级像素序列帧、文件角色分组、3D旋转预览、一键导出到游戏工程与设为AI参考）。',
     _meta: {
       ui: {
         prefersBorder: false,
@@ -155,13 +177,14 @@ registerAppTool(
   {
     title: '游戏素材库',
     description:
-      '打开本地游戏素材库界面（右侧边栏或左侧全屏）。支持浏览像素序列帧、2D立绘/场景/物品、Live2D、3D模型旋转查看、特效预览、音效试听与一键设为AI参考。',
+      '打开本地游戏素材库界面（右侧边栏或左侧全屏）。支持合集与多维标签筛选、单文件级像素序列帧播放、2D/3D/特效/音频预览、一键导出到游戏工程与设为 AI 参考。',
     inputSchema: {
       query: z.string().optional().describe('可选：打开时预填的搜索关键词。'),
       category: z
         .enum(['all', 'pixel', 'image2d', 'live2d', 'model3d', 'vfx', 'audio', 'ui', 'other'])
         .optional()
         .describe('可选：打开时定位到的素材大类。'),
+      collection: z.string().optional().describe('可选：打开时定位到的合集/项目包名称。'),
       asset_id: z.string().optional().describe('可选：打开时直接选中的素材 ID。'),
     },
     _meta: {
@@ -182,6 +205,7 @@ registerAppTool(
       viewMode: 'vault',
       initialQuery: args?.query,
       initialCategory: (args?.category as AssetCategory | 'all' | undefined) || 'all',
+      initialCollection: args?.collection,
       selectedAssetId: args?.asset_id,
       bootstrap,
     };
@@ -234,13 +258,14 @@ server.registerTool(
   {
     title: '搜索素材库',
     description:
-      '按关键词、素材大类、内容用途、美术风格、适用游戏类型或来源工具搜索本地游戏素材库，返回简洁摘要与本地路径。',
+      '按关键词、合集、素材大类、内容用途、美术风格、适用游戏类型或来源工具搜索本地游戏素材库，返回简洁摘要与本地路径。',
     inputSchema: {
-      query: z.string().optional().describe('关键词（匹配名称、标签、制作说明、文件名）。'),
+      query: z.string().optional().describe('关键词（匹配名称、合集、标签、制作说明、技术规格、文件名）。'),
       category: z
         .enum(['all', 'pixel', 'image2d', 'live2d', 'model3d', 'vfx', 'audio', 'ui', 'other'])
         .optional()
         .describe('素材大类。'),
+      collection: z.string().optional().describe('所属合集/项目包名称。'),
       usage_tag: z.string().optional().describe('内容用途标签，如 角色立绘、场景/背景、物品/道具。'),
       style_tag: z.string().optional().describe('美术风格标签，如 像素风、HD-2D、二次元/日系、国风/水墨。'),
       genre_tag: z.string().optional().describe('适用游戏类型标签，如 横版动作、RPG / Galgame。'),
@@ -252,6 +277,7 @@ server.registerTool(
     const results = vault.search({
       query: args?.query,
       category: args?.category,
+      collection: args?.collection,
       usageTag: args?.usage_tag,
       styleTag: args?.style_tag,
       genreTag: args?.genre_tag,
@@ -263,10 +289,12 @@ server.registerTool(
       name: a.name,
       category: a.category,
       categoryLabel: getCategoryLabel(a.category),
+      collections: a.collections,
       usageTags: a.usageTags,
       styleTags: a.styleTags,
       genreTags: a.genreTags,
       sourceTool: a.sourceTool,
+      spec: a.spec,
       favorite: a.favorite,
       folderPath: a.folderPath,
       primaryFile: a.primaryFile,
@@ -280,7 +308,7 @@ server.registerTool(
             compact
               .map(
                 (i) =>
-                  `- [${i.id}] ${i.name}（${i.categoryLabel}${i.styleTags.length ? ' · ' + i.styleTags.join('/') : ''}）→ ${i.folderPath}`,
+                  `- [${i.id}] ${i.name}（${i.categoryLabel}${i.collections.length ? ' · 合集:' + i.collections.join('/') : ''}${i.styleTags.length ? ' · ' + i.styleTags.join('/') : ''}）→ ${i.folderPath}`,
               )
               .join('\n'),
     );
@@ -291,7 +319,8 @@ server.registerTool(
   'get_asset_detail',
   {
     title: '读取素材详情与制作说明',
-    description: '获取某个素材的完整文件路径列表、制作说明、ComfyUI 提示词、序列帧配置与色板，便于参考复刻同风格素材或直接接入项目。',
+    description:
+      '获取某个素材的完整文件路径列表（按成品/引擎组件/源码分组含尺寸）、技术规格、单文件序列帧配置、制作说明、ComfyUI 提示词与色板，便于参考复刻同风格素材或直接接入项目。',
     inputSchema: {
       asset_id: z.string().describe('素材 ID。'),
     },
@@ -311,25 +340,29 @@ server.registerTool(
   {
     title: '保存素材到素材库',
     description:
-      '将本地文件或文件夹复制到用户的游戏素材库中，并写入制作说明与标签（ComfyUI PNG 会自动提取提示词）。所有标签和说明均可选，不设硬性限制。',
+      '将本地文件或文件夹复制到用户的游戏素材库中，并写入合集、标签、技术规格、单文件序列帧配置与制作说明（ComfyUI PNG 会自动提取提示词）。所有字段均可选。',
     inputSchema: {
       paths: z.array(z.string()).min(1).describe('要收入素材库的本地文件或文件夹绝对路径列表。'),
       name: z.string().optional().describe('素材显示名称（默认取文件名或文件夹名）。'),
       category: CATEGORY_ENUM.optional().describe('素材大类（可省略，会自动识别）。'),
+      collections: z.array(z.string()).optional().describe('可选：所属合集/项目包名称列表，如 ["星界女武神"]。'),
       usage_tags: z.array(z.string()).optional().describe('内容用途标签，如 ["角色立绘"]、["场景/背景"]。'),
       style_tags: z.array(z.string()).optional().describe('美术风格标签，如 ["像素风", "HD-2D"]。'),
       genre_tags: z.array(z.string()).optional().describe('适用游戏类型标签。'),
       source_tool: z.string().optional().describe('来源工具，如 ComfyUI、Blender、Aseprite、AI 生成。'),
       notes: z.string().optional().describe('制作说明（用了什么方法、提示词、参数、色板、以后怎么复用等）。'),
       palette: z.array(z.string()).optional().describe('可选：关键色板 Hex 列表。'),
-      sprite_cols: z.number().int().min(1).max(64).optional().describe('可选：序列帧列数。'),
-      sprite_rows: z.number().int().min(1).max(64).optional().describe('可选：序列帧行数。'),
-      sprite_fps: z.number().int().min(1).max(60).optional().describe('可选：序列帧播放帧率。'),
+      spec: SPEC_SCHEMA.optional().describe('可选：结构化美术/引擎技术规格（baseSize/perspective/facing/outline/anchors/engineTarget）。'),
+      source_project_path: z.string().optional().describe('可选：关联的源开发工程目录路径。'),
+      sprite_map: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional().describe('可选：单文件级序列帧配置映射（文件名 -> {enabled, cols, rows, fps}）。'),
+      sprite_cols: z.number().int().min(1).max(64).optional().describe('可选：兼容单张精灵表的列数。'),
+      sprite_rows: z.number().int().min(1).max(64).optional().describe('可选：兼容单张精灵表的行数。'),
+      sprite_fps: z.number().int().min(1).max(60).optional().describe('可选：兼容单张精灵表的播放帧率。'),
     },
   },
   async (args) => {
     const spritePatch =
-      args.sprite_cols || args.sprite_rows || args.sprite_fps
+      !args.sprite_map && (args.sprite_cols || args.sprite_rows || args.sprite_fps)
         ? {
             enabled: true,
             cols: args.sprite_cols || 4,
@@ -344,18 +377,49 @@ server.registerTool(
       name: args.name,
       meta: {
         category: args.category,
+        collections: args.collections,
         usageTags: args.usage_tags,
         styleTags: args.style_tags,
         genreTags: args.genre_tags,
         sourceTool: args.source_tool,
         notes: args.notes,
         palette: args.palette,
+        spec: args.spec,
+        sourceProjectPath: args.source_project_path,
+        spriteMap: args.sprite_map,
         sprite: spritePatch,
       },
     });
     return makeResult(
       { asset: created },
       `已收入素材库：[${created.id}] ${created.name}（${getCategoryLabel(created.category)}），保存在 ${created.folderPath}。`,
+    );
+  },
+);
+
+server.registerTool(
+  'export_to_project',
+  {
+    title: '一键导出素材到游戏工程',
+    description:
+      '将素材库中的指定素材导出到目标游戏工程目录（自动过滤预览 HTML 与源码文件，仅拷贝引擎可用成品与贴图/Shader；若目标为 Godot 工程会自动落入 assets/<slug>/）。',
+    inputSchema: {
+      asset_id: z.string().describe('要导出的素材 ID。'),
+      target_dir: z.string().describe('目标游戏工程目录路径（例如 D:\\Projects\\my-godot-game）。'),
+      include_preview: z.boolean().optional().describe('是否一并复制预览 HTML/封面图（默认 false）。'),
+      subfolder_name: z.string().optional().describe('可选：自定义导出子目录名。'),
+    },
+  },
+  async (args) => {
+    const res = vault.exportToProject({
+      assetId: args.asset_id,
+      targetDir: args.target_dir,
+      includePreview: Boolean(args.include_preview),
+      subfolderName: args.subfolder_name,
+    });
+    return makeResult(
+      res,
+      `已导出 ${res.copiedFiles.length} 个引擎文件到 ${res.exportedDir}${res.isGodotProject ? '（已识别为 Godot 工程）' : ''}。`,
     );
   },
 );
@@ -381,7 +445,7 @@ server.registerTool(
   'app_get_bootstrap',
   {
     title: 'Get Vault Bootstrap',
-    description: 'App-only: load settings, taxonomy, and indexed assets.',
+    description: 'App-only: load settings, taxonomy, live facet counts, and indexed assets.',
     _meta: APP_ONLY_META,
   },
   async () => {
@@ -407,11 +471,12 @@ server.registerTool(
   'app_update_asset',
   {
     title: 'Update Asset Metadata',
-    description: 'App-only: update name, tags, notes, favorite, palette, or sprite playback settings.',
+    description: 'App-only: update name, collections, tags, spec, notes, favorite, palette, or sprite settings.',
     inputSchema: {
       id: z.string(),
       name: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
+      collections: z.array(z.string()).optional(),
       usageTags: z.array(z.string()).optional(),
       styleTags: z.array(z.string()).optional(),
       genreTags: z.array(z.string()).optional(),
@@ -422,26 +487,96 @@ server.registerTool(
       primaryFile: z.string().optional(),
       previewFile: z.string().optional(),
       preview3dFile: z.string().optional(),
-      sprite: z
-        .object({
-          enabled: z.boolean().optional(),
-          cols: z.number().optional(),
-          rows: z.number().optional(),
-          frameCount: z.number().optional(),
-          fps: z.number().optional(),
-          scale: z.number().optional(),
-          pixelated: z.boolean().optional(),
-          frameFiles: z.array(z.string()).optional(),
-        })
-        .optional(),
+      sprite: SPRITE_PATCH_SCHEMA.optional(),
+      spriteMap: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional(),
+      fileRoles: z.record(z.string(), FILE_ROLE_ENUM).optional(),
+      spec: SPEC_SCHEMA.optional(),
+      sourceProjectPath: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
     const { id, ...patch } = args;
-    const asset = vault.updateAsset(id, patch);
+    const asset = vault.updateAsset(id, patch as Partial<import('../shared/types.js').AssetMetaDisk>);
     const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
     return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_update_file_sprite',
+  {
+    title: 'Update Per-File Sprite Playback Config',
+    description: 'App-only: persist sprite sheet slicing config strictly for a single image file without affecting sibling images.',
+    inputSchema: {
+      id: z.string(),
+      relPath: z.string(),
+      sprite: SPRITE_PATCH_SCHEMA,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const asset = vault.updateFileSprite(args.id, args.relPath, args.sprite);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_batch_update_assets',
+  {
+    title: 'Batch Organize Selected Assets',
+    description: 'App-only: batch assign collections, category, or tags to multiple assets at once.',
+    inputSchema: {
+      ids: z.array(z.string()).min(1),
+      addCollection: z.string().optional(),
+      removeCollection: z.string().optional(),
+      category: CATEGORY_ENUM.optional(),
+      addUsageTag: z.string().optional(),
+      addStyleTag: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const updatedCount = vault.batchUpdateAssets(args.ids, {
+      addCollection: args.addCollection,
+      removeCollection: args.removeCollection,
+      category: args.category,
+      addUsageTag: args.addUsageTag,
+      addStyleTag: args.addStyleTag,
+    });
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    return makeResult({ updatedCount, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_export_to_project',
+  {
+    title: 'Export Asset To Game Project',
+    description: 'App-only: open a native folder picker (or use supplied targetDir) and copy engine-ready files into a game project.',
+    inputSchema: {
+      assetId: z.string(),
+      targetDir: z.string().optional(),
+      includePreview: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    let targetDir = (args.targetDir || '').trim();
+    if (!targetDir) {
+      const picked = await vault.pickNativeDialog('folder', '选择要导出到的游戏工程目录（支持 Godot 工程根目录）');
+      if (picked.length === 0) {
+        return makeResult({ cancelled: true }, 'cancelled');
+      }
+      targetDir = picked[0];
+    }
+    const res = vault.exportToProject({
+      assetId: args.assetId,
+      targetDir,
+      includePreview: Boolean(args.includePreview),
+    });
+    return makeResult({ cancelled: false, ...res }, 'exported');
   },
 );
 
@@ -533,11 +668,12 @@ server.registerTool(
     inputSchema: {
       kind: z.enum(['files', 'folder']),
       autoImport: z.boolean().optional(),
+      title: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
-    const picked = await vault.pickNativeDialog(args.kind);
+    const picked = await vault.pickNativeDialog(args.kind, args.title);
     if (picked.length === 0) {
       return makeResult({ cancelled: true, paths: [] }, 'cancelled');
     }
@@ -590,11 +726,11 @@ server.registerTool(
   'app_open_local',
   {
     title: 'Open Local File Or App',
-    description: 'App-only: open asset file/folder in Windows Explorer, default app, Blender, or Godot.',
+    description: 'App-only: open asset file/folder/source project in Windows Explorer, default app, Blender, or Godot.',
     inputSchema: {
       assetId: z.string().optional(),
       relPath: z.string().optional(),
-      mode: z.enum(['folder', 'default', 'blender', 'godot', 'vault']),
+      mode: z.enum(['folder', 'default', 'blender', 'godot', 'vault', 'source_project']),
     },
     _meta: APP_ONLY_META,
   },
@@ -627,11 +763,11 @@ server.registerTool(
 server.registerTool(
   'app_manage_taxonomy',
   {
-    title: 'Manage Custom Tags',
-    description: 'App-only: add or remove custom usage/style/genre/sourceTool tags.',
+    title: 'Manage Custom Tags & Collections',
+    description: 'App-only: add or remove custom collections/usage/style/genre/sourceTool tags.',
     inputSchema: {
       action: z.enum(['add', 'remove']),
-      group: z.enum(['usageTags', 'styleTags', 'genreTags', 'sourceTools']),
+      group: z.enum(['collections', 'usageTags', 'styleTags', 'genreTags', 'sourceTools']),
       tag: z.string(),
     },
     _meta: APP_ONLY_META,

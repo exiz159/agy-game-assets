@@ -12,7 +12,9 @@ import type {
   AssetFileInfo,
   AssetItem,
   AssetMetaDisk,
+  AssetSpec,
   FileKind,
+  FileRole,
   SpriteConfig,
   VaultBootstrap,
 } from '../shared/types.js';
@@ -29,6 +31,17 @@ const BLEND_EXTS = new Set(['.blend']);
 const AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.flac', '.m4a']);
 const HTML_EXTS = new Set(['.html', '.htm']);
 const LIVE2D_EXTS = new Set(['.moc3', '.moc', '.cmo3']);
+const SHADER_AND_ENGINE_EXTS = new Set([
+  '.gdshader',
+  '.glsl',
+  '.frag',
+  '.vert',
+  '.shader',
+  '.tscn',
+  '.tres',
+  '.aseprite',
+  '.ase',
+]);
 const CODE_EXTS = new Set([
   '.gd',
   '.gdshader',
@@ -50,6 +63,11 @@ const CODE_EXTS = new Set([
   '.cs',
 ]);
 
+const ENGINE_TEX_RE =
+  /(^|[/_-])(mask|masks|normal|nrm|roughness|metallic|orm|ao|bump|height|specular|emissive|alpha|depth|eye_closed|rig_data)([_.-]|$)/i;
+const COVER_OR_STATIC_RE = /(preview|cover|thumb|封面|showcase|keyframe|cutout)/i;
+const SHEET_HINT_RE = /(sheet|strip|frames|spritesheet|spin|impact|fire|recoil|reload|walk|run|attack|idle|序列)/i;
+
 export function classifyFileKind(filename: string): FileKind {
   const lower = filename.toLowerCase();
   const ext = path.extname(lower);
@@ -62,6 +80,34 @@ export function classifyFileKind(filename: string): FileKind {
   if (HTML_EXTS.has(ext)) return 'html';
   if (CODE_EXTS.has(ext)) return 'code';
   return 'other';
+}
+
+export function classifyFileRole(
+  relPath: string,
+  kind: FileKind,
+  ext: string,
+  overrides?: Record<string, FileRole>,
+): FileRole {
+  if (overrides && overrides[relPath]) return overrides[relPath];
+  const norm = relPath.replace(/\\/g, '/').toLowerCase();
+  const base = path.basename(norm);
+
+  if (SHADER_AND_ENGINE_EXTS.has(ext) || kind === 'blend' || kind === 'live2d') {
+    return 'engine';
+  }
+  if (kind === 'code') {
+    return 'source';
+  }
+  if (kind === 'image' && (ENGINE_TEX_RE.test(norm) || norm.startsWith('masks/') || norm.startsWith('textures/masks/'))) {
+    return 'engine';
+  }
+  if (norm.startsWith('scripts/') || norm.startsWith('src/')) {
+    return 'source';
+  }
+  if (norm.startsWith('shaders/') || base.endsWith('.import')) {
+    return 'engine';
+  }
+  return 'showcase';
 }
 
 export function getMimeType(filePath: string): string {
@@ -106,7 +152,7 @@ function sanitizeSlug(raw: string): string {
   return cleaned.slice(0, 64) || `asset_${Date.now()}`;
 }
 
-function defaultSpriteConfig(partial?: Partial<SpriteConfig>): SpriteConfig {
+export function defaultSpriteConfig(partial?: Partial<SpriteConfig>): SpriteConfig {
   return {
     enabled: Boolean(partial?.enabled),
     cols: Math.max(1, Math.min(64, Number(partial?.cols) || 4)),
@@ -119,8 +165,26 @@ function defaultSpriteConfig(partial?: Partial<SpriteConfig>): SpriteConfig {
   };
 }
 
-function collectFilesRecursive(rootDir: string, maxFiles = 200): AssetFileInfo[] {
+function cleanSpec(spec?: AssetSpec): AssetSpec {
+  if (!spec || typeof spec !== 'object') return {};
+  const out: AssetSpec = {};
+  if (spec.baseSize?.trim()) out.baseSize = spec.baseSize.trim();
+  if (spec.perspective?.trim()) out.perspective = spec.perspective.trim();
+  if (spec.facing?.trim()) out.facing = spec.facing.trim();
+  if (spec.outline?.trim()) out.outline = spec.outline.trim();
+  if (spec.anchors?.trim()) out.anchors = spec.anchors.trim();
+  if (spec.engineTarget?.trim()) out.engineTarget = spec.engineTarget.trim();
+  return out;
+}
+
+function collectFilesRecursive(
+  rootDir: string,
+  fileRolesOverride?: Record<string, FileRole>,
+  maxFiles = 200,
+): { files: AssetFileInfo[]; comfyPromptDetected: string; detectedComfy: boolean } {
   const out: AssetFileInfo[] = [];
+  let comfyPromptDetected = '';
+  let detectedComfy = false;
 
   function walk(current: string) {
     if (out.length >= maxFiles) return;
@@ -145,12 +209,35 @@ function collectFilesRecursive(rootDir: string, maxFiles = 200): AssetFileInfo[]
           size = 0;
         }
         const relPath = path.relative(rootDir, full).replace(/\\/g, '/');
+        const ext = path.extname(ent.name).toLowerCase();
+        const kind = classifyFileKind(ent.name);
+        const role = classifyFileRole(relPath, kind, ext, fileRolesOverride);
+
+        let width: number | undefined;
+        let height: number | undefined;
+        if (ext === '.png') {
+          const info = inspectPngFile(full);
+          if (info) {
+            width = info.width;
+            height = info.height;
+            if (info.isComfyUI) {
+              detectedComfy = true;
+              if (!comfyPromptDetected && info.comfyPrompt) {
+                comfyPromptDetected = info.comfyPrompt;
+              }
+            }
+          }
+        }
+
         out.push({
           name: ent.name,
           relPath,
-          ext: path.extname(ent.name).toLowerCase(),
+          ext,
           size,
-          kind: classifyFileKind(ent.name),
+          kind,
+          role,
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
         });
       }
     }
@@ -158,15 +245,20 @@ function collectFilesRecursive(rootDir: string, maxFiles = 200): AssetFileInfo[]
 
   walk(rootDir);
   out.sort((a, b) => a.relPath.localeCompare(b.relPath, 'zh-CN'));
-  return out;
+  return { files: out, comfyPromptDetected, detectedComfy };
 }
 
-function pickBestFiles(files: AssetFileInfo[], meta: AssetMetaDisk): {
+function pickBestFiles(
+  files: AssetFileInfo[],
+  meta: AssetMetaDisk,
+): {
   primaryFile: string;
   previewFile: string;
   preview3dFile: string;
 } {
   const relSet = new Set(files.map((f) => f.relPath));
+  const showcaseFiles = files.filter((f) => f.role === 'showcase');
+  const pool = showcaseFiles.length > 0 ? showcaseFiles : files;
 
   const preview3dFile =
     (meta.preview3dFile && relSet.has(meta.preview3dFile) && meta.preview3dFile) ||
@@ -176,20 +268,21 @@ function pickBestFiles(files: AssetFileInfo[], meta: AssetMetaDisk): {
 
   const previewFile =
     (meta.previewFile && relSet.has(meta.previewFile) && meta.previewFile) ||
-    files.find((f) => f.kind === 'video')?.relPath ||
-    files.find((f) => f.kind === 'image' && /preview|cover|thumb|封面/i.test(f.name))?.relPath ||
-    files.find((f) => f.kind === 'image' && f.ext === '.gif')?.relPath ||
+    pool.find((f) => f.kind === 'video')?.relPath ||
+    pool.find((f) => f.kind === 'image' && /preview|cover|thumb|封面/i.test(f.name))?.relPath ||
+    pool.find((f) => f.kind === 'image' && f.ext === '.gif')?.relPath ||
+    pool.find((f) => f.kind === 'image')?.relPath ||
     files.find((f) => f.kind === 'image')?.relPath ||
     '';
 
   const primaryFile =
     (meta.primaryFile && relSet.has(meta.primaryFile) && meta.primaryFile) ||
-    files.find((f) => f.kind === 'html')?.relPath ||
+    pool.find((f) => f.kind === 'html')?.relPath ||
     preview3dFile ||
     files.find((f) => f.kind === 'blend')?.relPath ||
     files.find((f) => f.kind === 'live2d')?.relPath ||
-    files.find((f) => f.kind === 'video')?.relPath ||
-    files.find((f) => f.kind === 'audio')?.relPath ||
+    pool.find((f) => f.kind === 'video')?.relPath ||
+    pool.find((f) => f.kind === 'audio')?.relPath ||
     previewFile ||
     files.find((f) => f.kind === 'code')?.relPath ||
     files[0]?.relPath ||
@@ -198,41 +291,125 @@ function pickBestFiles(files: AssetFileInfo[], meta: AssetMetaDisk): {
   return { primaryFile, previewFile, preview3dFile };
 }
 
+function buildPerFileSpriteMap(
+  files: AssetFileInfo[],
+  category: AssetCategory,
+  legacySprite: SpriteConfig,
+  rawMap?: Record<string, Partial<SpriteConfig>>,
+): Record<string, SpriteConfig> {
+  const out: Record<string, SpriteConfig> = {};
+  const isPixelLike = category === 'pixel' || category === 'vfx';
+
+  for (const f of files) {
+    if (f.kind !== 'image') continue;
+
+    // 1. Explicit per-file configuration always wins
+    if (rawMap && rawMap[f.relPath]) {
+      out[f.relPath] = defaultSpriteConfig({
+        pixelated: legacySprite.pixelated ?? isPixelLike,
+        ...rawMap[f.relPath],
+      });
+      continue;
+    }
+
+    // 2. Never auto-slice GIFs, cover/preview images, or engine masks
+    if (f.ext === '.gif' || f.role !== 'showcase' || COVER_OR_STATIC_RE.test(f.name)) {
+      out[f.relPath] = defaultSpriteConfig({
+        ...legacySprite,
+        enabled: false,
+        frameFiles: undefined,
+      });
+      continue;
+    }
+
+    // 3. Explicit frame-count tag in filename (e.g. spritesheet_10f_96x96.png)
+    const explicitFrames = /(?:^|[_-])(\d{1,2})f(?:[_.-]|$)/i.exec(f.name);
+    if (explicitFrames) {
+      const cols = Math.max(2, Math.min(64, parseInt(explicitFrames[1], 10)));
+      out[f.relPath] = defaultSpriteConfig({
+        enabled: true,
+        cols,
+        rows: 1,
+        frameCount: cols,
+        fps: legacySprite.fps || 12,
+        scale: legacySprite.scale || 4,
+        pixelated: legacySprite.pixelated ?? isPixelLike,
+      });
+      continue;
+    }
+
+    // 4. Inherit legacy sprite config ONLY if the file actually looks like a sheet and divides evenly
+    if (legacySprite.enabled && SHEET_HINT_RE.test(f.name)) {
+      const cols = legacySprite.cols || 4;
+      const dividesCleanly = !f.width || f.width % cols === 0;
+      if (dividesCleanly && (!f.width || !f.height || f.width >= f.height * 2)) {
+        out[f.relPath] = defaultSpriteConfig({ ...legacySprite, enabled: true });
+        continue;
+      }
+    }
+
+    // 5. Auto-detect square-frame horizontal strips (e.g. 128x32 -> 4x1, 64x16 -> 4x1)
+    if (
+      isPixelLike &&
+      SHEET_HINT_RE.test(f.name) &&
+      f.width &&
+      f.height &&
+      f.height <= 128 &&
+      f.width >= f.height * 2 &&
+      f.width % f.height === 0
+    ) {
+      const ratio = f.width / f.height;
+      if (ratio >= 2 && ratio <= 16) {
+        out[f.relPath] = defaultSpriteConfig({
+          enabled: true,
+          cols: ratio,
+          rows: 1,
+          frameCount: ratio,
+          fps: legacySprite.fps || 12,
+          scale: legacySprite.scale || 4,
+          pixelated: true,
+        });
+        continue;
+      }
+    }
+
+    // 6. Default: clean static image (zero accidental slicing!)
+    out[f.relPath] = defaultSpriteConfig({
+      ...legacySprite,
+      enabled: false,
+      frameFiles: undefined,
+    });
+  }
+
+  return out;
+}
+
 function inferDefaults(
   folderName: string,
-  folderPath: string,
   files: AssetFileInfo[],
   existingMeta: AssetMetaDisk,
+  comfyPromptDetected: string,
+  detectedComfy: boolean,
 ): {
   category: AssetCategory;
   sourceTool: string;
   comfyPrompt: string;
   sprite: SpriteConfig;
+  spriteMap: Record<string, SpriteConfig>;
+  collections: string[];
   usageTags: string[];
   styleTags: string[];
 } {
   const lowerAll = `${folderName} ${files.map((f) => f.relPath).join(' ')}`.toLowerCase();
   const hasKind = (k: FileKind) => files.some((f) => f.kind === k);
 
-  let comfyPrompt = existingMeta.comfyPrompt || '';
-  let detectedComfy = false;
-  let pngDims: { width: number; height: number } | null = null;
-
-  const firstPng = files.find((f) => f.ext === '.png');
-  if (firstPng) {
-    const info = inspectPngFile(path.join(folderPath, firstPng.relPath));
-    if (info) {
-      pngDims = { width: info.width, height: info.height };
-      if (info.isComfyUI) {
-        detectedComfy = true;
-        if (!comfyPrompt && info.comfyPrompt) comfyPrompt = info.comfyPrompt;
-      }
-    }
-  }
+  const comfyPrompt = existingMeta.comfyPrompt || comfyPromptDetected || '';
+  const firstPng = files.find((f) => f.ext === '.png' && f.width && f.height);
+  const pngDims = firstPng && firstPng.width && firstPng.height ? { width: firstPng.width, height: firstPng.height } : null;
 
   let category: AssetCategory = existingMeta.category || 'other';
   if (!existingMeta.category) {
-    if (hasKind('live2d') || /live2d|spine/i.test(lowerAll)) {
+    if (hasKind('live2d') || /live2d|spine|skeleton2d/i.test(lowerAll)) {
       category = 'live2d';
     } else if (hasKind('model3d') || hasKind('blend')) {
       category = 'model3d';
@@ -249,7 +426,10 @@ function inferDefaults(
     } else if (hasKind('image')) {
       const looksPixel =
         /pixel|sprite|sheet|aseprite|tileset|walk|idle|run|attack|像素|序列帧|瓦片/i.test(lowerAll) ||
-        (pngDims !== null && !detectedComfy && Math.min(pngDims.width, pngDims.height) <= 256 && Math.max(pngDims.width, pngDims.height) <= 1024);
+        (pngDims !== null &&
+          !detectedComfy &&
+          Math.min(pngDims.width, pngDims.height) <= 256 &&
+          Math.max(pngDims.width, pngDims.height) <= 1024);
       category = looksPixel ? 'pixel' : 'image2d';
     } else if (hasKind('video')) {
       category = /vfx|effect|特效/i.test(lowerAll) ? 'vfx' : 'image2d';
@@ -267,25 +447,15 @@ function inferDefaults(
   }
 
   const sprite = defaultSpriteConfig(existingMeta.sprite);
-  if (existingMeta.sprite === undefined && (category === 'pixel' || category === 'vfx')) {
-    const imgFiles = files.filter((f) => f.kind === 'image' && f.ext !== '.gif');
-    if (imgFiles.length >= 2 && imgFiles.length <= 32) {
-      sprite.enabled = true;
-      sprite.frameFiles = imgFiles.map((f) => f.relPath);
-      sprite.frameCount = imgFiles.length;
-    } else if (pngDims && pngDims.width >= pngDims.height * 2 && pngDims.height <= 256) {
-      const cols = Math.min(32, Math.max(2, Math.round(pngDims.width / pngDims.height)));
-      sprite.enabled = true;
-      sprite.cols = cols;
-      sprite.rows = 1;
-      sprite.frameCount = cols;
-    }
-  }
+  const spriteMap = buildPerFileSpriteMap(files, category, sprite, existingMeta.spriteMap);
 
+  const collections = Array.isArray(existingMeta.collections)
+    ? Array.from(new Set(existingMeta.collections.map((c) => c.trim()).filter(Boolean)))
+    : [];
   const usageTags = Array.isArray(existingMeta.usageTags) ? [...existingMeta.usageTags] : [];
   const styleTags = Array.isArray(existingMeta.styleTags) ? [...existingMeta.styleTags] : [];
 
-  return { category, sourceTool, comfyPrompt, sprite, usageTags, styleTags };
+  return { category, sourceTool, comfyPrompt, sprite, spriteMap, collections, usageTags, styleTags };
 }
 
 export class AssetVault {
@@ -319,7 +489,6 @@ export class AssetVault {
       const fullPath = path.join(vaultDir, ent.name);
 
       if (ent.isDirectory()) {
-        const files = collectFilesRecursive(fullPath);
         const metaPath = path.join(fullPath, META_FILENAME);
         let meta: AssetMetaDisk = {};
         let hasMetaFile = false;
@@ -331,6 +500,8 @@ export class AssetVault {
             meta = {};
           }
         }
+
+        const { files, comfyPromptDetected, detectedComfy } = collectFilesRecursive(fullPath, meta.fileRoles);
         if (files.length === 0 && !hasMetaFile) continue;
 
         let stat: fs.Stats | null = null;
@@ -340,7 +511,7 @@ export class AssetVault {
           stat = null;
         }
 
-        const inferred = inferDefaults(ent.name, fullPath, files, meta);
+        const inferred = inferDefaults(ent.name, files, meta, comfyPromptDetected, detectedComfy);
         const picked = pickBestFiles(files, meta);
         const totalSize = files.reduce((acc, f) => acc + f.size, 0);
 
@@ -348,6 +519,7 @@ export class AssetVault {
           id: ent.name,
           name: meta.name?.trim() || ent.name,
           category: inferred.category,
+          collections: inferred.collections,
           usageTags: inferred.usageTags,
           styleTags: inferred.styleTags,
           genreTags: Array.isArray(meta.genreTags) ? [...meta.genreTags] : [],
@@ -360,6 +532,9 @@ export class AssetVault {
           preview3dFile: picked.preview3dFile,
           files,
           sprite: inferred.sprite,
+          spriteMap: inferred.spriteMap,
+          spec: cleanSpec(meta.spec),
+          sourceProjectPath: (meta.sourceProjectPath || '').trim(),
           comfyPrompt: inferred.comfyPrompt,
           folderPath: fullPath,
           isLooseFile: false,
@@ -386,22 +561,44 @@ export class AssetVault {
             meta = {};
           }
         }
+        const ext = path.extname(ent.name).toLowerCase();
+        const kind = classifyFileKind(ent.name);
+        let width: number | undefined;
+        let height: number | undefined;
+        let comfyPromptDetected = '';
+        let detectedComfy = false;
+        if (ext === '.png') {
+          const info = inspectPngFile(fullPath);
+          if (info) {
+            width = info.width;
+            height = info.height;
+            if (info.isComfyUI) {
+              detectedComfy = true;
+              comfyPromptDetected = info.comfyPrompt || '';
+            }
+          }
+        }
+
         const fileInfo: AssetFileInfo = {
           name: ent.name,
           relPath: ent.name,
-          ext: path.extname(ent.name).toLowerCase(),
+          ext,
           size: stat?.size || 0,
-          kind: classifyFileKind(ent.name),
+          kind,
+          role: classifyFileRole(ent.name, kind, ext, meta.fileRoles),
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
         };
         const files = [fileInfo];
         const stem = path.basename(ent.name, path.extname(ent.name));
-        const inferred = inferDefaults(stem, vaultDir, files, meta);
+        const inferred = inferDefaults(stem, files, meta, comfyPromptDetected, detectedComfy);
         const picked = pickBestFiles(files, meta);
 
         items.push({
           id: `__file__/${ent.name}`,
           name: meta.name?.trim() || stem,
           category: inferred.category,
+          collections: inferred.collections,
           usageTags: inferred.usageTags,
           styleTags: inferred.styleTags,
           genreTags: Array.isArray(meta.genreTags) ? [...meta.genreTags] : [],
@@ -414,6 +611,9 @@ export class AssetVault {
           preview3dFile: picked.preview3dFile,
           files,
           sprite: inferred.sprite,
+          spriteMap: inferred.spriteMap,
+          spec: cleanSpec(meta.spec),
+          sourceProjectPath: (meta.sourceProjectPath || '').trim(),
           comfyPrompt: inferred.comfyPrompt,
           folderPath: vaultDir,
           isLooseFile: true,
@@ -445,35 +645,65 @@ export class AssetVault {
     const assets = this.scan();
     const settings = this.store.getSettings();
 
+    const collectionSet = new Set<string>(settings.customTaxonomy.collections);
     const usageSet = new Set<string>([...DEFAULT_USAGE_TAGS, ...settings.customTaxonomy.usageTags]);
     const styleSet = new Set<string>([...DEFAULT_STYLE_TAGS, ...settings.customTaxonomy.styleTags]);
     const genreSet = new Set<string>([...DEFAULT_GENRE_TAGS, ...settings.customTaxonomy.genreTags]);
     const toolSet = new Set<string>([...DEFAULT_SOURCE_TOOLS, ...settings.customTaxonomy.sourceTools]);
 
     const categoryCounts: Record<string, number> = { all: assets.length };
+    const collectionCounts: Record<string, number> = {};
+    const usageCounts: Record<string, number> = {};
+    const styleCounts: Record<string, number> = {};
+    const genreCounts: Record<string, number> = {};
+    const sourceCounts: Record<string, number> = {};
+
     for (const a of assets) {
       categoryCounts[a.category] = (categoryCounts[a.category] || 0) + 1;
-      for (const t of a.usageTags) usageSet.add(t);
-      for (const t of a.styleTags) styleSet.add(t);
-      for (const t of a.genreTags) genreSet.add(t);
-      if (a.sourceTool) toolSet.add(a.sourceTool);
+      for (const c of a.collections) {
+        collectionSet.add(c);
+        collectionCounts[c] = (collectionCounts[c] || 0) + 1;
+      }
+      for (const t of a.usageTags) {
+        usageSet.add(t);
+        usageCounts[t] = (usageCounts[t] || 0) + 1;
+      }
+      for (const t of a.styleTags) {
+        styleSet.add(t);
+        styleCounts[t] = (styleCounts[t] || 0) + 1;
+      }
+      for (const t of a.genreTags) {
+        genreSet.add(t);
+        genreCounts[t] = (genreCounts[t] || 0) + 1;
+      }
+      if (a.sourceTool) {
+        toolSet.add(a.sourceTool);
+        sourceCounts[a.sourceTool] = (sourceCounts[a.sourceTool] || 0) + 1;
+      }
     }
 
     return {
       settings,
       previewBaseUrl,
       assets,
+      allCollections: Array.from(collectionSet),
       allUsageTags: Array.from(usageSet),
       allStyleTags: Array.from(styleSet),
       allGenreTags: Array.from(genreSet),
       allSourceTools: Array.from(toolSet),
       categoryCounts,
+      collectionCounts,
+      usageCounts,
+      styleCounts,
+      genreCounts,
+      sourceCounts,
     };
   }
 
   search(params: {
     query?: string;
     category?: string;
+    collection?: string;
     usageTag?: string;
     styleTag?: string;
     genreTag?: string;
@@ -485,6 +715,7 @@ export class AssetVault {
     return items.filter((item) => {
       if (params.favoriteOnly && !item.favorite) return false;
       if (params.category && params.category !== 'all' && item.category !== params.category) return false;
+      if (params.collection && !item.collections.includes(params.collection)) return false;
       if (params.usageTag && !item.usageTags.includes(params.usageTag)) return false;
       if (params.styleTag && !item.styleTags.includes(params.styleTag)) return false;
       if (params.genreTag && !item.genreTags.includes(params.genreTag)) return false;
@@ -496,6 +727,12 @@ export class AssetVault {
           item.notes,
           item.sourceTool,
           item.comfyPrompt,
+          item.sourceProjectPath,
+          item.spec.baseSize || '',
+          item.spec.perspective || '',
+          item.spec.facing || '',
+          item.spec.engineTarget || '',
+          ...item.collections,
           ...item.usageTags,
           ...item.styleTags,
           ...item.genreTags,
@@ -517,6 +754,15 @@ export class AssetVault {
     return path.join(item.folderPath, META_FILENAME);
   }
 
+  private readMetaDisk(metaPath: string): AssetMetaDisk {
+    if (!fs.existsSync(metaPath)) return {};
+    try {
+      return JSON.parse(fs.readFileSync(metaPath, 'utf8')) as AssetMetaDisk;
+    } catch {
+      return {};
+    }
+  }
+
   private writeMetaDisk(metaPath: string, data: AssetMetaDisk): void {
     fs.writeFileSync(metaPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
   }
@@ -526,19 +772,25 @@ export class AssetVault {
     if (!item) throw new Error(`找不到素材: ${id}`);
 
     const metaPath = this.getMetaPathForItem(item);
-    let existing: AssetMetaDisk = {};
-    if (fs.existsSync(metaPath)) {
-      try {
-        existing = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as AssetMetaDisk;
-      } catch {
-        existing = {};
-      }
-    }
+    const existing = this.readMetaDisk(metaPath);
 
     const now = new Date().toISOString();
+    const mergedSpriteMap: Record<string, Partial<SpriteConfig>> = {
+      ...(existing.spriteMap || {}),
+      ...(patch.spriteMap || {}),
+    };
+    const mergedFileRoles: Record<string, FileRole> | undefined =
+      patch.fileRoles !== undefined
+        ? { ...(existing.fileRoles || {}), ...patch.fileRoles }
+        : existing.fileRoles;
+
     const next: AssetMetaDisk = {
       name: patch.name !== undefined ? patch.name.trim() || item.name : existing.name || item.name,
       category: patch.category !== undefined ? patch.category : existing.category || item.category,
+      collections:
+        patch.collections !== undefined
+          ? Array.from(new Set(patch.collections.map((c) => c.trim()).filter(Boolean)))
+          : existing.collections || item.collections,
       usageTags: patch.usageTags !== undefined ? patch.usageTags : existing.usageTags || item.usageTags,
       styleTags: patch.styleTags !== undefined ? patch.styleTags : existing.styleTags || item.styleTags,
       genreTags: patch.genreTags !== undefined ? patch.genreTags : existing.genreTags || item.genreTags,
@@ -548,8 +800,16 @@ export class AssetVault {
       favorite: patch.favorite !== undefined ? patch.favorite : existing.favorite ?? item.favorite,
       primaryFile: patch.primaryFile !== undefined ? patch.primaryFile : existing.primaryFile || item.primaryFile,
       previewFile: patch.previewFile !== undefined ? patch.previewFile : existing.previewFile || item.previewFile,
-      preview3dFile: patch.preview3dFile !== undefined ? patch.preview3dFile : existing.preview3dFile || item.preview3dFile,
+      preview3dFile:
+        patch.preview3dFile !== undefined ? patch.preview3dFile : existing.preview3dFile || item.preview3dFile,
       sprite: patch.sprite !== undefined ? { ...item.sprite, ...patch.sprite } : existing.sprite || item.sprite,
+      ...(Object.keys(mergedSpriteMap).length > 0 ? { spriteMap: mergedSpriteMap } : {}),
+      ...(mergedFileRoles && Object.keys(mergedFileRoles).length > 0 ? { fileRoles: mergedFileRoles } : {}),
+      spec: patch.spec !== undefined ? cleanSpec(patch.spec) : existing.spec || item.spec,
+      sourceProjectPath:
+        patch.sourceProjectPath !== undefined
+          ? patch.sourceProjectPath.trim()
+          : existing.sourceProjectPath ?? item.sourceProjectPath,
       comfyPrompt: patch.comfyPrompt !== undefined ? patch.comfyPrompt : existing.comfyPrompt ?? item.comfyPrompt,
       createdAt: existing.createdAt || item.createdAt || now,
       updatedAt: now,
@@ -559,6 +819,127 @@ export class AssetVault {
     const refreshed = this.scan().find((a) => a.id === id);
     if (!refreshed) throw new Error('更新后未能重新读取素材');
     return refreshed;
+  }
+
+  updateFileSprite(id: string, relPath: string, spritePatch: Partial<SpriteConfig>): AssetItem {
+    const item = this.getById(id);
+    if (!item) throw new Error(`找不到素材: ${id}`);
+    const base = item.spriteMap[relPath] || defaultSpriteConfig({ enabled: false, pixelated: item.category === 'pixel' });
+    const nextFileCfg: SpriteConfig = defaultSpriteConfig({ ...base, ...spritePatch });
+    // Store per-file config cleanly and ensure legacy global sprite.enabled doesn't hijack other files
+    return this.updateAsset(id, {
+      sprite: { ...item.sprite, enabled: false },
+      spriteMap: { [relPath]: nextFileCfg },
+    });
+  }
+
+  batchUpdateAssets(
+    ids: string[],
+    patch: {
+      addCollection?: string;
+      removeCollection?: string;
+      category?: AssetCategory;
+      addUsageTag?: string;
+      addStyleTag?: string;
+    },
+  ): number {
+    let count = 0;
+    const addCol = patch.addCollection?.trim();
+    const remCol = patch.removeCollection?.trim();
+    const addUsage = patch.addUsageTag?.trim();
+    const addStyle = patch.addStyleTag?.trim();
+
+    if (addCol) this.store.addCustomTag('collections', addCol);
+    if (addUsage) this.store.addCustomTag('usageTags', addUsage);
+    if (addStyle) this.store.addCustomTag('styleTags', addStyle);
+
+    for (const id of ids) {
+      const item = this.getById(id);
+      if (!item) continue;
+      const nextPatch: Partial<AssetMetaDisk> = {};
+      if (patch.category) nextPatch.category = patch.category;
+      if (addCol || remCol) {
+        let cols = [...item.collections];
+        if (addCol && !cols.includes(addCol)) cols.push(addCol);
+        if (remCol) cols = cols.filter((c) => c !== remCol);
+        nextPatch.collections = cols;
+      }
+      if (addUsage && !item.usageTags.includes(addUsage)) {
+        nextPatch.usageTags = [...item.usageTags, addUsage];
+      }
+      if (addStyle && !item.styleTags.includes(addStyle)) {
+        nextPatch.styleTags = [...item.styleTags, addStyle];
+      }
+      if (Object.keys(nextPatch).length > 0) {
+        this.updateAsset(id, nextPatch);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  exportToProject(params: {
+    assetId: string;
+    targetDir: string;
+    includePreview?: boolean;
+    subfolderName?: string;
+  }): {
+    exportedDir: string;
+    copiedFiles: string[];
+    skippedFiles: string[];
+    isGodotProject: boolean;
+  } {
+    const item = this.getById(params.assetId);
+    if (!item) throw new Error(`找不到素材: ${params.assetId}`);
+    const cleanTarget = params.targetDir.trim();
+    if (!cleanTarget) throw new Error('请指定目标游戏工程目录');
+
+    const resolvedTarget = path.resolve(cleanTarget);
+    const isGodotProject = fs.existsSync(path.join(resolvedTarget, 'project.godot'));
+    const slug = sanitizeSlug(params.subfolderName?.trim() || item.id.replace(/^__file__\//, ''));
+    const exportedDir = isGodotProject
+      ? path.join(resolvedTarget, 'assets', slug)
+      : path.join(resolvedTarget, slug);
+
+    fs.mkdirSync(exportedDir, { recursive: true });
+
+    const copiedFiles: string[] = [];
+    const skippedFiles: string[] = [];
+
+    for (const f of item.files) {
+      const isPreviewShell =
+        f.kind === 'html' ||
+        f.role === 'source' ||
+        (!params.includePreview &&
+          f.kind === 'image' &&
+          /(^|[_-])(preview|cover|thumb|showcase|keyframe)([_.-]|$)/i.test(f.name) &&
+          item.files.some((o) => o.kind === 'image' && o.relPath !== f.relPath && o.role === 'showcase'));
+
+      if (isPreviewShell && !params.includePreview) {
+        skippedFiles.push(f.relPath);
+        continue;
+      }
+
+      const src = this.resolveAssetFilePath(item.id, f.relPath);
+      const dst = this.safeJoinInside(exportedDir, f.relPath);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+      copiedFiles.push(f.relPath);
+    }
+
+    // Fallback: if everything got filtered (e.g. standalone HTML/code asset), copy all non-meta files
+    if (copiedFiles.length === 0) {
+      skippedFiles.length = 0;
+      for (const f of item.files) {
+        const src = this.resolveAssetFilePath(item.id, f.relPath);
+        const dst = this.safeJoinInside(exportedDir, f.relPath);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+        copiedFiles.push(f.relPath);
+      }
+    }
+
+    return { exportedDir, copiedFiles, skippedFiles, isGodotProject };
   }
 
   deleteAsset(id: string): { trashedTo: string } {
@@ -627,7 +1008,6 @@ export class AssetVault {
 
     const { slug, targetDir } = this.allocateFolder(inferredName);
 
-    // Strip shared leading folder prefix if all uploaded files came from one picked directory
     const splitPaths = params.files.map((f) => f.relPath.replace(/\\/g, '/').replace(/^\/+/, '').split('/'));
     const stripFirst =
       splitPaths.every((parts) => parts.length > 1) &&
@@ -642,34 +1022,7 @@ export class AssetVault {
       fs.writeFileSync(dest, Buffer.from(params.files[i].base64, 'base64'));
     }
 
-    const now = new Date().toISOString();
-    const scannedFiles = collectFilesRecursive(targetDir);
-    const inferred = inferDefaults(slug, targetDir, scannedFiles, params.meta || {});
-    const picked = pickBestFiles(scannedFiles, params.meta || {});
-
-    const meta: AssetMetaDisk = {
-      name: params.name?.trim() || inferredName,
-      category: params.meta?.category || inferred.category,
-      usageTags: params.meta?.usageTags || inferred.usageTags,
-      styleTags: params.meta?.styleTags || inferred.styleTags,
-      genreTags: params.meta?.genreTags || [],
-      sourceTool: params.meta?.sourceTool || inferred.sourceTool,
-      notes: params.meta?.notes || '',
-      palette: params.meta?.palette || [],
-      favorite: Boolean(params.meta?.favorite),
-      primaryFile: params.meta?.primaryFile || picked.primaryFile,
-      previewFile: params.meta?.previewFile || picked.previewFile,
-      preview3dFile: params.meta?.preview3dFile || picked.preview3dFile,
-      sprite: params.meta?.sprite ? defaultSpriteConfig(params.meta.sprite) : inferred.sprite,
-      comfyPrompt: params.meta?.comfyPrompt || inferred.comfyPrompt,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    this.writeMetaDisk(path.join(targetDir, META_FILENAME), meta);
-    const created = this.scan().find((a) => a.id === slug);
-    if (!created) throw new Error('导入后未能扫描到新素材');
-    return created;
+    return this.finalizeImportedFolder(slug, targetDir, params.name?.trim() || inferredName, params.meta);
   }
 
   private copyRecursiveFiltered(src: string, dst: string): void {
@@ -718,26 +1071,40 @@ export class AssetVault {
       }
     }
 
+    return this.finalizeImportedFolder(slug, targetDir, params.name?.trim() || inferredName, params.meta);
+  }
+
+  private finalizeImportedFolder(
+    slug: string,
+    targetDir: string,
+    displayName: string,
+    metaPatch?: Partial<AssetMetaDisk>,
+  ): AssetItem {
     const now = new Date().toISOString();
-    const scannedFiles = collectFilesRecursive(targetDir);
-    const inferred = inferDefaults(slug, targetDir, scannedFiles, params.meta || {});
-    const picked = pickBestFiles(scannedFiles, params.meta || {});
+    const { files, comfyPromptDetected, detectedComfy } = collectFilesRecursive(targetDir, metaPatch?.fileRoles);
+    const inferred = inferDefaults(slug, files, metaPatch || {}, comfyPromptDetected, detectedComfy);
+    const picked = pickBestFiles(files, metaPatch || {});
 
     const meta: AssetMetaDisk = {
-      name: params.name?.trim() || inferredName,
-      category: params.meta?.category || inferred.category,
-      usageTags: params.meta?.usageTags || inferred.usageTags,
-      styleTags: params.meta?.styleTags || inferred.styleTags,
-      genreTags: params.meta?.genreTags || [],
-      sourceTool: params.meta?.sourceTool || inferred.sourceTool,
-      notes: params.meta?.notes || '',
-      palette: params.meta?.palette || [],
-      favorite: Boolean(params.meta?.favorite),
-      primaryFile: params.meta?.primaryFile || picked.primaryFile,
-      previewFile: params.meta?.previewFile || picked.previewFile,
-      preview3dFile: params.meta?.preview3dFile || picked.preview3dFile,
-      sprite: params.meta?.sprite ? defaultSpriteConfig(params.meta.sprite) : inferred.sprite,
-      comfyPrompt: params.meta?.comfyPrompt || inferred.comfyPrompt,
+      name: displayName,
+      category: metaPatch?.category || inferred.category,
+      collections: metaPatch?.collections || inferred.collections,
+      usageTags: metaPatch?.usageTags || inferred.usageTags,
+      styleTags: metaPatch?.styleTags || inferred.styleTags,
+      genreTags: metaPatch?.genreTags || [],
+      sourceTool: metaPatch?.sourceTool || inferred.sourceTool,
+      notes: metaPatch?.notes || '',
+      palette: metaPatch?.palette || [],
+      favorite: Boolean(metaPatch?.favorite),
+      primaryFile: metaPatch?.primaryFile || picked.primaryFile,
+      previewFile: metaPatch?.previewFile || picked.previewFile,
+      preview3dFile: metaPatch?.preview3dFile || picked.preview3dFile,
+      sprite: metaPatch?.sprite ? defaultSpriteConfig(metaPatch.sprite) : { ...inferred.sprite, enabled: false },
+      ...(metaPatch?.spriteMap ? { spriteMap: metaPatch.spriteMap } : {}),
+      ...(metaPatch?.fileRoles ? { fileRoles: metaPatch.fileRoles } : {}),
+      ...(metaPatch?.spec && Object.keys(cleanSpec(metaPatch.spec)).length > 0 ? { spec: cleanSpec(metaPatch.spec) } : {}),
+      ...(metaPatch?.sourceProjectPath ? { sourceProjectPath: metaPatch.sourceProjectPath.trim() } : {}),
+      comfyPrompt: metaPatch?.comfyPrompt || inferred.comfyPrompt,
       createdAt: now,
       updatedAt: now,
     };
@@ -842,10 +1209,19 @@ export class AssetVault {
   openLocal(target: {
     assetId?: string;
     relPath?: string;
-    mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault';
+    mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault' | 'source_project';
   }): { ok: boolean; targetPath: string } {
     const settings = this.store.getSettings();
     let targetPath = this.getVaultDir();
+
+    if (target.mode === 'source_project' && target.assetId) {
+      const item = this.getById(target.assetId);
+      if (!item || !item.sourceProjectPath) throw new Error('该素材未设置关联源工程路径');
+      if (!fs.existsSync(item.sourceProjectPath)) throw new Error(`源工程目录不存在: ${item.sourceProjectPath}`);
+      targetPath = item.sourceProjectPath;
+      spawn('explorer.exe', [targetPath], { detached: true, stdio: 'ignore' }).unref();
+      return { ok: true, targetPath };
+    }
 
     if (target.mode !== 'vault' && target.assetId) {
       const item = this.getById(target.assetId);
@@ -882,7 +1258,6 @@ export class AssetVault {
       return { ok: true, targetPath };
     }
 
-    // Default system opener on Windows
     spawn('cmd.exe', ['/c', 'start', '""', targetPath], {
       detached: true,
       stdio: 'ignore',
@@ -891,20 +1266,22 @@ export class AssetVault {
     return { ok: true, targetPath };
   }
 
-  async pickNativeDialog(kind: 'files' | 'folder'): Promise<string[]> {
+  async pickNativeDialog(kind: 'files' | 'folder', title?: string): Promise<string[]> {
+    const folderDesc = (title || '选择要导入游戏素材库的文件夹').replace(/"/g, '');
+    const fileTitle = (title || '选择要导入游戏素材库的文件').replace(/"/g, '');
     const script =
       kind === 'folder'
         ? [
             'Add-Type -AssemblyName System.Windows.Forms',
             '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
-            '$dlg.Description = "选择要导入游戏素材库的文件夹"',
+            `$dlg.Description = "${folderDesc}"`,
             '$dlg.UseDescriptionForTitle = $true',
             'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
           ].join('; ')
         : [
             'Add-Type -AssemblyName System.Windows.Forms',
             '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
-            '$dlg.Title = "选择要导入游戏素材库的文件"',
+            `$dlg.Title = "${fileTitle}"`,
             '$dlg.Multiselect = $true',
             '$dlg.Filter = "所有文件 (*.*)|*.*"',
             'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileNames | ForEach-Object { Write-Output $_ } }',

@@ -52,6 +52,7 @@ function detectDefaultGodot(): string {
 
 function emptyCustomTaxonomy(): CustomTaxonomy {
   return {
+    collections: [],
     usageTags: [],
     styleTags: [],
     genreTags: [],
@@ -117,6 +118,7 @@ export class SettingsStore {
     return {
       ...this.settings,
       customTaxonomy: {
+        collections: [...this.settings.customTaxonomy.collections],
         usageTags: [...this.settings.customTaxonomy.usageTags],
         styleTags: [...this.settings.customTaxonomy.styleTags],
         genreTags: [...this.settings.customTaxonomy.genreTags],
@@ -141,6 +143,7 @@ export class SettingsStore {
     }
     if (patch.customTaxonomy) {
       this.settings.customTaxonomy = {
+        collections: Array.from(new Set(patch.customTaxonomy.collections || this.settings.customTaxonomy.collections)),
         usageTags: Array.from(new Set(patch.customTaxonomy.usageTags || this.settings.customTaxonomy.usageTags)),
         styleTags: Array.from(new Set(patch.customTaxonomy.styleTags || this.settings.customTaxonomy.styleTags)),
         genreTags: Array.from(new Set(patch.customTaxonomy.genreTags || this.settings.customTaxonomy.genreTags)),
