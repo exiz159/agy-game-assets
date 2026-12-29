@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Film, Maximize2, Pause, Play, SkipBack, SkipForward, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  Film,
+  Maximize2,
+  Pause,
+  Play,
+  RotateCcw,
+  SkipBack,
+  SkipForward,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import type { SpriteConfig } from '../../shared/types.js';
 import { callAppTool } from '../bridge.js';
@@ -18,6 +28,9 @@ interface Props {
 
 type StageBg = 'checker' | 'dark' | 'light' | 'glass';
 
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 12;
+
 export const SpriteViewer: React.FC<Props> = ({
   app,
   assetId,
@@ -33,7 +46,10 @@ export const SpriteViewer: React.FC<Props> = ({
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
   const [frameUrls, setFrameUrls] = useState<string[]>([]);
   const [bg, setBg] = useState<StageBg>('checker');
+  const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit');
   const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
   const [pixelated, setPixelated] = useState<boolean>(sprite.pixelated ?? isPixelCategory);
 
   const [animateMode, setAnimateMode] = useState<boolean>(Boolean(sprite.enabled));
@@ -52,6 +68,15 @@ export const SpriteViewer: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgObjRef = useRef<HTMLImageElement | null>(null);
   const multiImgsRef = useRef<HTMLImageElement[]>([]);
+  const dragRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number; moved: boolean }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+    moved: false,
+  });
+  const saveTimerRef = useRef<number | null>(null);
 
   const isGif = relPath.toLowerCase().endsWith('.gif');
 
@@ -68,8 +93,26 @@ export const SpriteViewer: React.FC<Props> = ({
     return () => ro.disconnect();
   }, []);
 
+  // Non-passive native wheel listener so wheel zoom ALWAYS works and never scrolls parent panels
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((z * factor).toFixed(3)))));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
   // Strictly bind playback state to THIS file's per-file sprite config (never leaks across sibling images!)
   useEffect(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     setAnimateMode(!isGif && Boolean(sprite.enabled));
     setCols(sprite.cols || 4);
     setRows(sprite.rows || 1);
@@ -78,11 +121,26 @@ export const SpriteViewer: React.FC<Props> = ({
     setPixelated(sprite.pixelated ?? isPixelCategory);
     setUseMultiFiles(!isGif && Boolean(sprite.frameFiles && sprite.frameFiles.length >= 2));
     setFrameIdx(0);
+    setFitMode('fit');
     setZoom(1);
-  }, [assetId, relPath, isPixelCategory, isGif, sprite.enabled, sprite.cols, sprite.rows, sprite.frameCount, sprite.fps, sprite.pixelated]);
+    setPan({ x: 0, y: 0 });
+  }, [
+    assetId,
+    relPath,
+    isPixelCategory,
+    isGif,
+    sprite.enabled,
+    sprite.cols,
+    sprite.rows,
+    sprite.frameCount,
+    sprite.fps,
+    sprite.pixelated,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
+    // Clear previous image ref immediately to prevent stale-frame flicker when switching files
+    imgObjRef.current = null;
     setImgUrl('');
     setImgDims(null);
 
@@ -167,6 +225,18 @@ export const SpriteViewer: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [animateMode, playing, fps, totalFrames]);
 
+  // Smart auto-fit scale for static images (upscales tiny 16x16 / 32x16 / 64x32 pixel sprites cleanly!)
+  const computeBaseScale = (w: number, h: number): number => {
+    if (fitMode === 'actual') return 1;
+    const availW = Math.max(80, stageSize.w * 0.88);
+    const availH = Math.max(80, stageSize.h * 0.88);
+    const rawFit = Math.min(availW / Math.max(1, w), availH / Math.max(1, h));
+    if (pixelated && rawFit >= 1) {
+      return Math.max(1, Math.min(16, Math.floor(rawFit)));
+    }
+    return Math.min(8, rawFit);
+  };
+
   useEffect(() => {
     if (!animateMode) return;
     const canvas = canvasRef.current;
@@ -174,21 +244,29 @@ export const SpriteViewer: React.FC<Props> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const dpr = pixelated ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     const stageW = Math.max(240, stageSize.w);
     const stageH = Math.max(200, stageSize.h);
-    canvas.width = stageW;
-    canvas.height = stageH;
+    canvas.width = Math.round(stageW * dpr);
+    canvas.height = Math.round(stageH * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, stageW, stageH);
     ctx.imageSmoothingEnabled = !pixelated;
 
     if (useMultiFiles) {
       const im = multiImgsRef.current[frameIdx % Math.max(1, multiImgsRef.current.length)];
       if (!im || !im.naturalWidth) return;
-      const baseScale = Math.min((stageW * 0.9) / im.naturalWidth, (stageH * 0.9) / im.naturalHeight);
+      const baseScale = computeBaseScale(im.naturalWidth, im.naturalHeight);
       const s = baseScale * zoom;
       const dw = im.naturalWidth * s;
       const dh = im.naturalHeight * s;
-      ctx.drawImage(im, Math.round((stageW - dw) / 2), Math.round((stageH - dh) / 2), Math.round(dw), Math.round(dh));
+      ctx.drawImage(
+        im,
+        Math.round((stageW - dw) / 2 + pan.x),
+        Math.round((stageH - dh) / 2 + pan.y),
+        Math.round(dw),
+        Math.round(dh),
+      );
       return;
     }
 
@@ -202,7 +280,7 @@ export const SpriteViewer: React.FC<Props> = ({
     const col = idx % safeCols;
     const row = Math.floor(idx / safeCols);
 
-    const baseScale = Math.min((stageW * 0.9) / fw, (stageH * 0.9) / fh);
+    const baseScale = computeBaseScale(fw, fh);
     const s = baseScale * zoom;
     const dw = fw * s;
     const dh = fh * s;
@@ -213,14 +291,18 @@ export const SpriteViewer: React.FC<Props> = ({
       row * fh,
       fw,
       fh,
-      Math.round((stageW - dw) / 2),
-      Math.round((stageH - dh) / 2),
+      Math.round((stageW - dw) / 2 + pan.x),
+      Math.round((stageH - dh) / 2 + pan.y),
       Math.round(dw),
       Math.round(dh),
     );
-  }, [animateMode, frameIdx, cols, rows, totalFrames, zoom, pixelated, imgDims, useMultiFiles, frameUrls, stageSize]);
+  }, [animateMode, frameIdx, cols, rows, totalFrames, zoom, pan, fitMode, pixelated, imgDims, useMultiFiles, frameUrls, stageSize]);
 
   const persistSprite = (overrides?: Partial<SpriteConfig>) => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     onSaveSprite(relPath, {
       enabled: overrides?.enabled ?? animateMode,
       cols: overrides?.cols ?? cols,
@@ -234,67 +316,150 @@ export const SpriteViewer: React.FC<Props> = ({
     });
   };
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.2 : -0.2;
-    setZoom((z) => Math.max(0.5, Math.min(6, Number((z + delta).toFixed(2)))));
+  const schedulePersistSprite = (overrides: Partial<SpriteConfig>) => {
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      persistSprite(overrides);
+    }, 300);
   };
+
+  const resetView = () => {
+    setFitMode('fit');
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const toggleFitActual = () => {
+    setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'));
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const stepZoom = (dir: 1 | -1) => {
+    const factor = dir > 0 ? 1.3 : 1 / 1.3;
+    setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((z * factor).toFixed(3)))));
+  };
+
+  const handlePointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pan.x,
+      origY: pan.y,
+      moved: false,
+    };
+    setDragging(true);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!dragRef.current.active) return;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragRef.current.moved = true;
+    setPan({ x: dragRef.current.origX + dx, y: dragRef.current.origY + dy });
+  };
+
+  const handlePointerUp = (e: React.PointerEvent) => {
+    if (!dragRef.current.active) return;
+    dragRef.current.active = false;
+    setDragging(false);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  const staticBaseScale = imgDims ? computeBaseScale(imgDims.w, imgDims.h) : 1;
+  const staticEffectiveScale = staticBaseScale * zoom;
+  const displayScaleLabel = imgDims
+    ? animateMode
+      ? `${Math.round(zoom * 100)}%`
+      : staticEffectiveScale >= 1.5
+        ? `${Number(staticEffectiveScale.toFixed(1))}×`
+        : `${Math.round(staticEffectiveScale * 100)}%`
+    : `${Math.round(zoom * 100)}%`;
+
+  const isViewModified = zoom !== 1 || pan.x !== 0 || pan.y !== 0 || fitMode !== 'fit';
 
   return (
     <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
       <div
         ref={stageRef}
         className={`preview-stage-surface bg-${bg}`}
-        onWheel={handleWheel}
+        style={{ cursor: dragging ? 'grabbing' : 'grab', userSelect: 'none' }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         onDoubleClick={() => {
-          if (!fullscreen && onExpand) onExpand();
+          if (dragRef.current.moved) return;
+          if (isViewModified) {
+            resetView();
+          } else if (!fullscreen && onExpand) {
+            onExpand();
+          }
         }}
-        title={fullscreen ? '滚轮缩放' : '双击或点右上角按钮放大全屏查看'}
+        title={isViewModified ? '滚轮缩放 · 拖拽平移 · 双击重置视角' : fullscreen ? '滚轮缩放 · 拖拽平移' : '滚轮缩放 · 拖拽平移 · 双击放大全屏'}
       >
         {animateMode ? (
           <canvas
             ref={canvasRef}
             className={pixelated ? 'pixelated' : ''}
-            style={{ width: '100%', height: '100%' }}
+            style={{ width: '100%', height: '100%', pointerEvents: 'none' }}
           />
         ) : imgUrl ? (
           <img
             src={imgUrl}
             alt={relPath}
+            draggable={false}
             className={pixelated ? 'pixelated' : ''}
-            style={{
-              maxWidth: '94%',
-              maxHeight: '94%',
-              objectFit: 'contain',
-              transform: `scale(${zoom})`,
-              transition: 'transform 0.12s ease',
-            }}
+            style={
+              imgDims
+                ? {
+                    width: `${Math.max(1, Math.round(imgDims.w * staticEffectiveScale))}px`,
+                    height: `${Math.max(1, Math.round(imgDims.h * staticEffectiveScale))}px`,
+                    maxWidth: 'none',
+                    maxHeight: 'none',
+                    transform: `translate(${Math.round(pan.x)}px, ${Math.round(pan.y)}px)`,
+                    pointerEvents: 'none',
+                    flexShrink: 0,
+                  }
+                : {
+                    maxWidth: '90%',
+                    maxHeight: '90%',
+                    objectFit: 'contain',
+                    pointerEvents: 'none',
+                  }
+            }
           />
         ) : (
           <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>载入图片中...</span>
         )}
 
         {imgDims && (
-          <div
-            style={{
-              position: 'absolute',
-              top: 8,
-              left: 10,
-              padding: '3px 8px',
-              borderRadius: 7,
-              fontSize: 11,
-              background: 'var(--glass-bg-strong)',
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
-          >
+          <div className="stage-info-pill">
             {imgDims.w} × {imgDims.h}px
-            {animateMode ? ` · 帧 ${frameIdx + 1}/${totalFrames}` : ` · ${Math.round(zoom * 100)}%`}
+            {animateMode ? ` · 帧 ${frameIdx + 1}/${totalFrames}` : ''}
+            {' · '}
+            {displayScaleLabel}
+            {fitMode === 'actual' ? ' (1:1)' : ''}
           </div>
         )}
 
         {!fullscreen && onExpand && (
-          <button type="button" className="stage-expand-btn" onClick={onExpand}>
+          <button
+            type="button"
+            className="stage-expand-btn"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onExpand();
+            }}
+          >
             <Maximize2 size={12} /> 放大预览
           </button>
         )}
@@ -310,6 +475,8 @@ export const SpriteViewer: React.FC<Props> = ({
               onClick={() => {
                 const next = !animateMode;
                 setAnimateMode(next);
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
                 persistSprite({ enabled: next });
               }}
             >
@@ -327,20 +494,34 @@ export const SpriteViewer: React.FC<Props> = ({
           >
             像素锐利
           </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-          >
+          <button type="button" className="btn btn-sm" onClick={() => stepZoom(-1)} title="缩小 (滚轮向下)">
             <ZoomOut size={12} />
           </button>
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => setZoom((z) => Math.min(6, Number((z + 0.25).toFixed(2))))}
+            onClick={resetView}
+            title="点击重置适应舞台与居中"
+            style={{ minWidth: 46 }}
           >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => stepZoom(1)} title="放大 (滚轮向上)">
             <ZoomIn size={12} />
           </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${fitMode === 'actual' ? 'btn-primary' : ''}`}
+            onClick={toggleFitActual}
+            title={fitMode === 'actual' ? '当前 1:1 原始像素，点击恢复自动适应舞台' : '切换到 1:1 原始像素比例'}
+          >
+            {fitMode === 'actual' ? '适应' : '1:1'}
+          </button>
+          {isViewModified && (
+            <button type="button" className="btn btn-sm" onClick={resetView} title="重置缩放与平移">
+              <RotateCcw size={11.5} />
+            </button>
+          )}
         </div>
 
         <div className="stage-group">
@@ -409,7 +590,14 @@ export const SpriteViewer: React.FC<Props> = ({
                   max={64}
                   className="mini-num-input"
                   value={cols}
-                  onChange={(e) => setCols(Math.max(1, Number(e.target.value) || 1))}
+                  onChange={(e) => {
+                    const next = Math.max(1, Math.min(64, Number(e.target.value) || 1));
+                    setCols(next);
+                    schedulePersistSprite({ cols: next });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') persistSprite({ cols });
+                  }}
                   onBlur={() => persistSprite({ cols })}
                 />
                 <span>行</span>
@@ -419,7 +607,14 @@ export const SpriteViewer: React.FC<Props> = ({
                   max={64}
                   className="mini-num-input"
                   value={rows}
-                  onChange={(e) => setRows(Math.max(1, Number(e.target.value) || 1))}
+                  onChange={(e) => {
+                    const next = Math.max(1, Math.min(64, Number(e.target.value) || 1));
+                    setRows(next);
+                    schedulePersistSprite({ rows: next });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') persistSprite({ rows });
+                  }}
                   onBlur={() => persistSprite({ rows })}
                 />
               </>
@@ -431,7 +626,14 @@ export const SpriteViewer: React.FC<Props> = ({
               max={60}
               className="mini-num-input"
               value={fps}
-              onChange={(e) => setFps(Math.max(1, Math.min(60, Number(e.target.value) || 8)))}
+              onChange={(e) => {
+                const next = Math.max(1, Math.min(60, Number(e.target.value) || 8));
+                setFps(next);
+                schedulePersistSprite({ fps: next });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') persistSprite({ fps });
+              }}
               onBlur={() => persistSprite({ fps })}
             />
           </div>

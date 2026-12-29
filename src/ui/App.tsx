@@ -1,24 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRightLeft,
   Box,
+  Check,
   ChevronDown,
   ChevronRight,
   Code2,
   Film,
   Filter,
   FolderKanban,
+  FolderMinus,
   FolderOpen,
   FolderPlus,
   Image as ImageIcon,
   LayoutGrid,
   Layers,
+  ListChecks,
   Music,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Star,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -41,7 +48,8 @@ import {
   syncHostTheme,
   type HostCaps,
 } from './bridge.js';
-import { AssetCard } from './components/AssetCard.js';
+import { ASSET_DRAG_MIME, AssetCard } from './components/AssetCard.js';
+import { CollectionManageModal } from './components/CollectionManageModal.js';
 import { ImportModal } from './components/ImportModal.js';
 import { InlineCardView } from './components/InlineCardView.js';
 import { InspectorPanel } from './components/InspectorPanel.js';
@@ -57,6 +65,15 @@ async function fileToBase64(file: File): Promise<string> {
     bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(bin);
+}
+
+function isExternalFileDrag(e: React.DragEvent): boolean {
+  const types = Array.from(e.dataTransfer?.types || []);
+  return types.includes('Files') && !types.includes(ASSET_DRAG_MIME);
+}
+
+function isInternalAssetDrag(e: React.DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types || []).includes(ASSET_DRAG_MIME);
 }
 
 function renderCatMiniIcon(cat: AssetCategory) {
@@ -78,9 +95,18 @@ function renderCatMiniIcon(cat: AssetCategory) {
   }
 }
 
+interface CollectionQuickMenuState {
+  assetId: string;
+  x: number;
+  y: number;
+  sourceCollection?: string;
+}
+
 export const VaultApp: React.FC = () => {
   const appRef = useRef<App | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const themeModeRef = useRef<'auto' | 'dark' | 'light'>('auto');
+  const fileDragDepthRef = useRef(0);
 
   const [connected, setConnected] = useState(false);
   const [caps, setCaps] = useState<HostCaps>({
@@ -106,7 +132,7 @@ export const VaultApp: React.FC = () => {
   const [sortBy, setSortBy] = useState<'updated' | 'name' | 'size'>('updated');
   const [groupMode, setGroupMode] = useState<'grid' | 'collection'>('grid');
 
-  // Sidebar collapsible sections & compact filter drawer
+  // Sidebar collapsible sections, compact drawer & inline collection editing
   const [openSections, setOpenSections] = useState({
     collections: true,
     categories: true,
@@ -118,15 +144,25 @@ export const VaultApp: React.FC = () => {
   const [compactDrawerOpen, setCompactDrawerOpen] = useState(false);
   const [addingSidebarCol, setAddingSidebarCol] = useState(false);
   const [sidebarColDraft, setSidebarColDraft] = useState('');
+  const [renamingCol, setRenamingCol] = useState<string | null>(null);
+  const [renameColDraft, setRenameColDraft] = useState('');
+  const [deletingCol, setDeletingCol] = useState<string | null>(null);
+  const [dropTargetCol, setDropTargetCol] = useState<string | null>(null);
+
+  // Card floating collection quick-menu popover
+  const [colMenu, setColMenu] = useState<CollectionQuickMenuState | null>(null);
+  const [colMenuNewName, setColMenuNewName] = useState('');
 
   // Selection, batch collection bar & modals
   const [selectedId, setSelectedId] = useState<string>('');
   const [lightbox, setLightbox] = useState<{ assetId: string; relPath?: string } | null>(null);
   const [refIds, setRefIds] = useState<string[]>([]);
   const [batchColOpen, setBatchColOpen] = useState(false);
+  const [batchColMode, setBatchColMode] = useState<'add' | 'move' | 'remove'>('add');
   const [batchColDraft, setBatchColDraft] = useState('');
   const [showImport, setShowImport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [manageColModal, setManageColModal] = useState<{ open: boolean; focus?: string }>({ open: false });
   const [draggingOver, setDraggingOver] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [toast, setToast] = useState('');
@@ -135,8 +171,12 @@ export const VaultApp: React.FC = () => {
   const showToast = (msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(''), 2800);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 3000);
   };
+
+  useEffect(() => {
+    themeModeRef.current = bootstrap?.settings.themeMode || 'auto';
+  }, [bootstrap?.settings.themeMode]);
 
   useEffect(() => {
     const app = createVaultApp();
@@ -148,6 +188,7 @@ export const VaultApp: React.FC = () => {
       setPayload(sc);
       if (sc.bootstrap) {
         setBootstrap(sc.bootstrap);
+        themeModeRef.current = sc.bootstrap.settings.themeMode;
         syncHostTheme(app, sc.bootstrap.settings.themeMode);
       }
       if (sc.initialQuery) setQuery(sc.initialQuery);
@@ -162,7 +203,7 @@ export const VaultApp: React.FC = () => {
     };
 
     app.onhostcontextchanged = () => {
-      syncHostTheme(app, bootstrap?.settings.themeMode || 'auto');
+      syncHostTheme(app, themeModeRef.current);
     };
 
     void (async () => {
@@ -170,10 +211,11 @@ export const VaultApp: React.FC = () => {
         await app.connect();
         setConnected(true);
         setCaps(readHostCaps(app));
-        syncHostTheme(app, 'auto');
+        syncHostTheme(app, themeModeRef.current);
         const fresh = await callAppTool<VaultBootstrap>(app, 'app_get_bootstrap', {});
         if (fresh && fresh.settings) {
           setBootstrap((prev) => prev || fresh);
+          themeModeRef.current = fresh.settings.themeMode;
           syncHostTheme(app, fresh.settings.themeMode);
         }
       } catch {
@@ -193,9 +235,19 @@ export const VaultApp: React.FC = () => {
     return () => ro.disconnect();
   }, []);
 
-  const assets = bootstrap?.assets || [];
+  // Close card collection popover on Escape
+  useEffect(() => {
+    if (!colMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColMenu(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [colMenu]);
 
-  // Only surface populated tags in filter sidebars (zero dead/empty clicks!) sorted by count desc
+  const assets = bootstrap?.assets || [];
+  const allCollections = bootstrap?.allCollections || [];
+
   const populatedUsageTags = useMemo(() => {
     const counts = bootstrap?.usageCounts || {};
     return (bootstrap?.allUsageTags || [])
@@ -283,8 +335,28 @@ export const VaultApp: React.FC = () => {
     sortBy,
   ]);
 
+  const favCount = useMemo(() => assets.filter((a) => a.favorite).length, [assets]);
+  const uncollectedCount = useMemo(() => assets.filter((a) => a.collections.length === 0).length, [assets]);
+
+  const activeFilterCount =
+    (category !== 'all' ? 1 : 0) +
+    (collectionFilter ? 1 : 0) +
+    usageFilters.length +
+    styleFilters.length +
+    genreFilters.length +
+    (sourceFilter ? 1 : 0) +
+    (favOnly ? 1 : 0);
+
+  const hasActiveFilters = Boolean(query) || activeFilterCount > 0;
+
   const groupedByCollection = useMemo(() => {
     const map = new Map<string, AssetItem[]>();
+    // Include empty collections when unfiltered so users can drag assets right into new collections
+    if (!hasActiveFilters) {
+      for (const col of allCollections) {
+        map.set(col, []);
+      }
+    }
     for (const a of filteredAssets) {
       const keys = a.collections.length > 0 ? a.collections : ['未归类合集'];
       for (const k of keys) {
@@ -298,7 +370,7 @@ export const VaultApp: React.FC = () => {
       if (kb === '未归类合集') return -1;
       return ka.localeCompare(kb, 'zh-CN');
     });
-  }, [filteredAssets]);
+  }, [filteredAssets, allCollections, hasActiveFilters]);
 
   const selectedAsset = useMemo(
     () => assets.find((a) => a.id === selectedId) || null,
@@ -310,22 +382,15 @@ export const VaultApp: React.FC = () => {
     [assets, lightbox],
   );
 
+  const colMenuAsset = useMemo(
+    () => (colMenu ? assets.find((a) => a.id === colMenu.assetId) || null : null),
+    [assets, colMenu],
+  );
+
   const pickedRefAssets = useMemo(
     () => refIds.map((id) => assets.find((a) => a.id === id)).filter((a): a is AssetItem => Boolean(a)),
     [refIds, assets],
   );
-
-  const favCount = useMemo(() => assets.filter((a) => a.favorite).length, [assets]);
-  const uncollectedCount = useMemo(() => assets.filter((a) => a.collections.length === 0).length, [assets]);
-
-  const activeFilterCount =
-    (category !== 'all' ? 1 : 0) +
-    (collectionFilter ? 1 : 0) +
-    usageFilters.length +
-    styleFilters.length +
-    genreFilters.length +
-    (sourceFilter ? 1 : 0) +
-    (favOnly ? 1 : 0);
 
   const toggleMulti = (setter: React.Dispatch<React.SetStateAction<string[]>>, tag: string) => {
     setter((prev) => (prev.includes(tag) ? prev.filter((x) => x !== tag) : [...prev, tag]));
@@ -427,22 +492,161 @@ export const VaultApp: React.FC = () => {
     }
   };
 
-  const handleBatchAssignCollection = async (colName: string) => {
-    const clean = colName.trim();
+  // --- First-Class Collection CRUD & Asset Moving ---
+
+  const handleCreateCollection = async (name: string) => {
+    const clean = name.trim();
     const app = appRef.current;
-    if (!app || !clean || refIds.length === 0) return;
+    if (!app || !clean) return;
+    try {
+      const res = await callAppTool<{ bootstrap: VaultBootstrap }>(app, 'app_manage_collection', {
+        action: 'create',
+        name: clean,
+      });
+      if (res.bootstrap) setBootstrap(res.bootstrap);
+      showToast(`已创建合集「${clean}」`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '创建合集失败');
+    }
+  };
+
+  const handleRenameCollection = async (oldName: string, newName: string) => {
+    const clean = newName.trim();
+    const app = appRef.current;
+    if (!app || !clean || clean === oldName) return;
+    try {
+      const res = await callAppTool<{
+        updatedAssets: number;
+        merged: boolean;
+        bootstrap: VaultBootstrap;
+      }>(app, 'app_manage_collection', {
+        action: 'rename',
+        name: oldName,
+        newName: clean,
+      });
+      if (res.bootstrap) setBootstrap(res.bootstrap);
+      if (collectionFilter === oldName) setCollectionFilter(clean);
+      showToast(
+        res.merged
+          ? `已将合集「${oldName}」合并到「${clean}」（同步 ${res.updatedAssets} 项素材）`
+          : `已重命名合集为「${clean}」（同步 ${res.updatedAssets} 项素材）`,
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '重命名失败');
+    }
+  };
+
+  const handleDeleteCollection = async (name: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool<{ updatedAssets: number; bootstrap: VaultBootstrap }>(
+        app,
+        'app_manage_collection',
+        { action: 'delete', name },
+      );
+      if (res.bootstrap) setBootstrap(res.bootstrap);
+      if (collectionFilter === name) setCollectionFilter('');
+      showToast(`已删除合集「${name}」（保留全部 ${res.updatedAssets} 项素材文件）`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '删除合集失败');
+    }
+  };
+
+  const handleToggleAssetCollection = async (asset: AssetItem, colName: string) => {
+    const exists = asset.collections.includes(colName);
+    const nextCols = exists ? asset.collections.filter((c) => c !== colName) : [...asset.collections, colName];
+    await handleUpdateAsset(asset.id, { collections: nextCols });
+    showToast(exists ? `已将「${asset.name}」移出合集「${colName}」` : `已将「${asset.name}」加入合集「${colName}」`);
+  };
+
+  const handleBatchCollectionOp = async (
+    ids: string[],
+    op: {
+      addCollection?: string;
+      removeCollection?: string;
+      moveFromCollection?: string;
+      moveToCollection?: string;
+      clearCollections?: boolean;
+    },
+    successMsg: string,
+  ) => {
+    const app = appRef.current;
+    if (!app || ids.length === 0) return;
     try {
       const res = await callAppTool<{ updatedCount: number; bootstrap: VaultBootstrap }>(
         app,
         'app_batch_update_assets',
-        { ids: refIds, addCollection: clean },
+        { ids, ...op },
       );
       if (res.bootstrap) setBootstrap(res.bootstrap);
-      setBatchColOpen(false);
-      setBatchColDraft('');
-      showToast(`已将 ${res.updatedCount} 项素材归入合集「${clean}」`);
+      showToast(successMsg.replace('{n}', String(res.updatedCount)));
     } catch (e) {
-      showToast(e instanceof Error ? e.message : '批量归档失败');
+      showToast(e instanceof Error ? e.message : '整理合集失败');
+    }
+  };
+
+  const handleBatchDockCollectionClick = async (colName: string) => {
+    const clean = colName.trim();
+    if (!clean || refIds.length === 0) return;
+    if (batchColMode === 'add') {
+      await handleBatchCollectionOp(refIds, { addCollection: clean }, `已将 {n} 项素材加入合集「${clean}」`);
+    } else if (batchColMode === 'move') {
+      const fromCol = collectionFilter && collectionFilter !== '__uncollected__' ? collectionFilter : '*';
+      await handleBatchCollectionOp(
+        refIds,
+        { moveFromCollection: fromCol, moveToCollection: clean },
+        fromCol !== '*'
+          ? `已将 {n} 项素材从「${fromCol}」移动到「${clean}」`
+          : `已将 {n} 项素材移动到合集「${clean}」`,
+      );
+    } else {
+      await handleBatchCollectionOp(refIds, { removeCollection: clean }, `已将 {n} 项素材从合集「${clean}」移出`);
+    }
+    setBatchColOpen(false);
+    setBatchColDraft('');
+  };
+
+  const handleDropAssetsToCollection = async (e: React.DragEvent, targetCol: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropTargetCol(null);
+    const raw = e.dataTransfer?.getData(ASSET_DRAG_MIME);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as { ids?: string[]; sourceCollection?: string };
+      const ids = Array.isArray(parsed.ids) ? parsed.ids : [];
+      if (ids.length === 0) return;
+      const srcCol = parsed.sourceCollection || '';
+
+      if (targetCol === '__uncollected__') {
+        if (srcCol && srcCol !== '未归类合集') {
+          await handleBatchCollectionOp(
+            ids,
+            { removeCollection: srcCol },
+            `已将 {n} 项素材从合集「${srcCol}」移出`,
+          );
+        } else {
+          await handleBatchCollectionOp(ids, { clearCollections: true }, `已将 {n} 项素材移出全部合集`);
+        }
+        return;
+      }
+
+      if (srcCol && srcCol !== targetCol && srcCol !== '未归类合集') {
+        await handleBatchCollectionOp(
+          ids,
+          { moveFromCollection: srcCol, moveToCollection: targetCol },
+          `已将 {n} 项素材从「${srcCol}」移动到「${targetCol}」`,
+        );
+      } else {
+        await handleBatchCollectionOp(
+          ids,
+          { addCollection: targetCol },
+          `已将 {n} 项素材加入合集「${targetCol}」`,
+        );
+      }
+    } catch {
+      // ignore invalid drag payload
     }
   };
 
@@ -463,6 +667,7 @@ export const VaultApp: React.FC = () => {
   const handleUploadFiles = async (params: {
     name?: string;
     category?: AssetCategory;
+    collections?: string[];
     sourceTool?: string;
     notes?: string;
     files: Array<{ relPath: string; base64: string }>;
@@ -479,6 +684,7 @@ export const VaultApp: React.FC = () => {
     paths: string[];
     name?: string;
     category?: AssetCategory;
+    collections?: string[];
     sourceTool?: string;
     notes?: string;
   }) => {
@@ -490,13 +696,22 @@ export const VaultApp: React.FC = () => {
     showToast(`已导入：${res.asset?.name || '新素材'}`);
   };
 
-  const handlePickNative = async (kind: 'files' | 'folder') => {
+  const handlePickNative = async (
+    kind: 'files' | 'folder',
+    meta?: {
+      name?: string;
+      category?: AssetCategory;
+      collections?: string[];
+      sourceTool?: string;
+      notes?: string;
+    },
+  ) => {
     const app = appRef.current;
     if (!app) return;
     const res = await callAppTool<{ cancelled: boolean; asset?: AssetItem; bootstrap?: VaultBootstrap }>(
       app,
       'app_pick_native_dialog',
-      { kind, autoImport: true },
+      { kind, autoImport: true, ...(meta || {}) },
     );
     if (res.cancelled) return;
     if (res.bootstrap) setBootstrap(res.bootstrap);
@@ -538,6 +753,7 @@ export const VaultApp: React.FC = () => {
     const res = await callAppTool<{ bootstrap: VaultBootstrap }>(app, 'app_save_settings', patch);
     if (res.bootstrap) {
       setBootstrap(res.bootstrap);
+      themeModeRef.current = res.bootstrap.settings.themeMode;
       syncHostTheme(app, res.bootstrap.settings.themeMode);
     }
     showToast('设置已保存');
@@ -563,15 +779,16 @@ export const VaultApp: React.FC = () => {
       setAddingSidebarCol(false);
       return;
     }
-    await handleAddCustomTag('collections', clean);
+    await handleCreateCollection(clean);
     setSidebarColDraft('');
     setAddingSidebarCol(false);
-    showToast(`已创建合集「${clean}」`);
   };
 
   const handleDropFiles = async (e: React.DragEvent) => {
     e.preventDefault();
+    fileDragDepthRef.current = 0;
     setDraggingOver(false);
+    if (!isExternalFileDrag(e)) return;
     const list = e.dataTransfer?.files;
     if (!list || list.length === 0) return;
     try {
@@ -579,7 +796,9 @@ export const VaultApp: React.FC = () => {
       for (const f of Array.from(list)) {
         payloadFiles.push({ relPath: f.name, base64: await fileToBase64(f) });
       }
-      await handleUploadFiles({ files: payloadFiles });
+      const cols =
+        collectionFilter && collectionFilter !== '__uncollected__' ? [collectionFilter] : undefined;
+      await handleUploadFiles({ files: payloadFiles, collections: cols });
     } catch (err) {
       showToast(err instanceof Error ? err.message : '拖拽导入失败');
     }
@@ -600,8 +819,6 @@ export const VaultApp: React.FC = () => {
     setFavOnly(false);
   };
 
-  const hasActiveFilters = Boolean(query) || activeFilterCount > 0;
-
   if (payload?.viewMode === 'card' && appRef.current) {
     return (
       <InlineCardView
@@ -614,14 +831,19 @@ export const VaultApp: React.FC = () => {
     );
   }
 
-  const renderCard = (a: AssetItem) => (
+  const currentColContext =
+    collectionFilter && collectionFilter !== '__uncollected__' ? collectionFilter : undefined;
+
+  const renderCard = (a: AssetItem, groupCol?: string) => (
     <AssetCard
-      key={a.id}
+      key={`${groupCol || 'grid'}::${a.id}`}
       app={appRef.current!}
       asset={a}
       previewBaseUrl={bootstrap?.previewBaseUrl || ''}
       selected={selectedId === a.id}
       refPicked={refIds.includes(a.id)}
+      dragAssetIds={refIds}
+      sourceCollection={groupCol || currentColContext}
       onSelect={() => setSelectedId(a.id)}
       onOpenLightbox={() => {
         setSelectedId(a.id);
@@ -631,19 +853,40 @@ export const VaultApp: React.FC = () => {
         e.stopPropagation();
         toggleRefId(a.id);
       }}
+      onOpenCollectionMenu={(anchor, srcCol) => {
+        setColMenuNewName('');
+        setColMenu({ assetId: a.id, x: anchor.x, y: anchor.y, sourceCollection: srcCol });
+      }}
     />
   );
+
+  // Collections currently present across selected refIds (for Batch Remove mode)
+  const batchRemovableCols = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of pickedRefAssets) {
+      for (const c of a.collections) set.add(c);
+    }
+    return Array.from(set);
+  }, [pickedRefAssets]);
 
   return (
     <div
       ref={rootRef}
       className={`vault-shell ${compact ? 'compact' : ''}`}
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
+        if (!isExternalFileDrag(e)) return;
         e.preventDefault();
-        if (!draggingOver) setDraggingOver(true);
+        fileDragDepthRef.current += 1;
+        setDraggingOver(true);
+      }}
+      onDragOver={(e) => {
+        if (!isExternalFileDrag(e)) return;
+        e.preventDefault();
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDraggingOver(false);
+        if (!isExternalFileDrag(e)) return;
+        fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+        if (fileDragDepthRef.current === 0) setDraggingOver(false);
       }}
       onDrop={(e) => void handleDropFiles(e)}
     >
@@ -696,7 +939,7 @@ export const VaultApp: React.FC = () => {
         </button>
       </header>
 
-      {/* Compact Top Filters (Side Pane Mode: Clean Pills + Smart Expandable Facet Drawer) */}
+      {/* Compact Top Filters (Side Pane Mode: Clean Pills + Manage Collections + Expandable Facet Drawer) */}
       {compact && (
         <div className="compact-filters">
           <div className="pill-scroll">
@@ -718,7 +961,7 @@ export const VaultApp: React.FC = () => {
             >
               <Star size={11} fill={favOnly ? 'currentColor' : 'none'} /> 收藏 ({favCount})
             </button>
-            {(bootstrap?.allCollections || []).map((col) => (
+            {allCollections.map((col) => (
               <button
                 key={`col-${col}`}
                 type="button"
@@ -728,6 +971,19 @@ export const VaultApp: React.FC = () => {
                 <FolderKanban size={10.5} /> {col} ({bootstrap?.collectionCounts?.[col] || 0})
               </button>
             ))}
+            <button
+              type="button"
+              className="tag-chip tag-chip-muted"
+              onClick={() =>
+                setManageColModal({
+                  open: true,
+                  focus: collectionFilter && collectionFilter !== '__uncollected__' ? collectionFilter : undefined,
+                })
+              }
+              title="新建、重命名、删除合集并管理合集内素材"
+            >
+              <Pencil size={10.5} /> 管理合集
+            </button>
             {CATEGORIES.filter((c) => (bootstrap?.categoryCounts?.[c.id] || 0) > 0 || category === c.id).map((c) => (
               <button
                 key={c.id}
@@ -854,7 +1110,7 @@ export const VaultApp: React.FC = () => {
               </button>
             </div>
 
-            {/* Collections / Project Packs */}
+            {/* Collections / Project Packs — Full CRUD + Drag-and-Drop Targets! */}
             <div>
               <div className="sidebar-section-title">
                 <button
@@ -865,19 +1121,39 @@ export const VaultApp: React.FC = () => {
                   {openSections.collections ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                   <span>合集 / 项目包</span>
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => {
-                    setOpenSections((s) => ({ ...s, collections: true }));
-                    setAddingSidebarCol((v) => !v);
-                  }}
-                  title="新建项目合集"
-                >
-                  <Plus size={10} />
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 20, padding: '0 5px', fontSize: 10.5 }}
+                    onClick={() =>
+                      setManageColModal({
+                        open: true,
+                        focus:
+                          collectionFilter && collectionFilter !== '__uncollected__'
+                            ? collectionFilter
+                            : undefined,
+                      })
+                    }
+                    title="打开合集管理面板（批量编辑成员、重命名、删除）"
+                  >
+                    <SlidersHorizontal size={10} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                    onClick={() => {
+                      setOpenSections((s) => ({ ...s, collections: true }));
+                      setAddingSidebarCol((v) => !v);
+                    }}
+                    title="新建项目合集"
+                  >
+                    <Plus size={10} />
+                  </button>
+                </div>
               </div>
+
               {openSections.collections && (
                 <div className="cat-list">
                   {addingSidebarCol && (
@@ -907,34 +1183,160 @@ export const VaultApp: React.FC = () => {
                       </button>
                     </div>
                   )}
-                  {(bootstrap?.allCollections || []).map((col) => (
-                    <button
-                      key={col}
-                      type="button"
-                      className={`cat-item ${collectionFilter === col ? 'active' : ''}`}
-                      onClick={() => setCollectionFilter((prev) => (prev === col ? '' : col))}
-                    >
-                      <span className="cat-item-left" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        <FolderKanban size={12.5} style={{ flexShrink: 0 }} />
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{col}</span>
-                      </span>
-                      <span className="cat-count">{bootstrap?.collectionCounts?.[col] || 0}</span>
-                    </button>
-                  ))}
-                  {uncollectedCount > 0 && (bootstrap?.allCollections || []).length > 0 && (
-                    <button
-                      type="button"
-                      className={`cat-item ${collectionFilter === '__uncollected__' ? 'active' : ''}`}
+
+                  {allCollections.map((col) => {
+                    const isRenaming = renamingCol === col;
+                    const isDeleting = deletingCol === col;
+                    const isDropHot = dropTargetCol === col;
+
+                    if (isRenaming) {
+                      return (
+                        <div key={col} style={{ display: 'flex', gap: 4, padding: '3px 4px' }}>
+                          <input
+                            className="glass-input"
+                            style={{ height: 26, padding: '0 7px', fontSize: 11.5 }}
+                            autoFocus
+                            value={renameColDraft}
+                            onChange={(e) => setRenameColDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                void handleRenameCollection(col, renameColDraft);
+                                setRenamingCol(null);
+                              }
+                              if (e.key === 'Escape') setRenamingCol(null);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            style={{ height: 26, padding: '0 6px' }}
+                            title="保存名称"
+                            onClick={() => {
+                              void handleRenameCollection(col, renameColDraft);
+                              setRenamingCol(null);
+                            }}
+                          >
+                            <Check size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ height: 26, padding: '0 5px' }}
+                            onClick={() => setRenamingCol(null)}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    if (isDeleting) {
+                      return (
+                        <div key={col} className="sidebar-confirm-strip">
+                          <span>删合集「{col}」？(保留素材)</span>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              style={{ height: 21, padding: '0 7px', fontSize: 10.5 }}
+                              onClick={() => {
+                                void handleDeleteCollection(col);
+                                setDeletingCol(null);
+                              }}
+                            >
+                              删
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
+                              onClick={() => setDeletingCol(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={col}
+                        className={`cat-item col-sidebar-row ${collectionFilter === col ? 'active' : ''} ${isDropHot ? 'drop-target-active' : ''}`}
+                        onClick={() => setCollectionFilter((prev) => (prev === col ? '' : col))}
+                        onDragOver={(e) => {
+                          if (!isInternalAssetDrag(e)) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (dropTargetCol !== col) setDropTargetCol(col);
+                        }}
+                        onDragLeave={() => {
+                          if (dropTargetCol === col) setDropTargetCol(null);
+                        }}
+                        onDrop={(e) => void handleDropAssetsToCollection(e, col)}
+                        title={`点击筛选「${col}」，或直接把右侧素材卡片拖到这里归入/移动`}
+                      >
+                        <span className="cat-item-left" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <FolderKanban size={12.5} style={{ flexShrink: 0 }} />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{col}</span>
+                        </span>
+                        <span className="col-row-right">
+                          <span className="col-row-actions" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className="col-mini-btn"
+                              title="重命名合集"
+                              onClick={() => {
+                                setDeletingCol(null);
+                                setRenamingCol(col);
+                                setRenameColDraft(col);
+                              }}
+                            >
+                              <Pencil size={10.5} />
+                            </button>
+                            <button
+                              type="button"
+                              className="col-mini-btn danger"
+                              title="删除合集（不删素材）"
+                              onClick={() => {
+                                setRenamingCol(null);
+                                setDeletingCol(col);
+                              }}
+                            >
+                              <Trash2 size={10.5} />
+                            </button>
+                          </span>
+                          <span className="cat-count col-row-count">{bootstrap?.collectionCounts?.[col] || 0}</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+
+                  {uncollectedCount > 0 && allCollections.length > 0 && (
+                    <div
+                      className={`cat-item ${collectionFilter === '__uncollected__' ? 'active' : ''} ${dropTargetCol === '__uncollected__' ? 'drop-target-active' : ''}`}
                       style={{ opacity: 0.78 }}
                       onClick={() =>
                         setCollectionFilter((prev) => (prev === '__uncollected__' ? '' : '__uncollected__'))
                       }
+                      onDragOver={(e) => {
+                        if (!isInternalAssetDrag(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (dropTargetCol !== '__uncollected__') setDropTargetCol('__uncollected__');
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetCol === '__uncollected__') setDropTargetCol(null);
+                      }}
+                      onDrop={(e) => void handleDropAssetsToCollection(e, '__uncollected__')}
+                      title="拖到这里可将素材移出合集"
                     >
                       <span className="cat-item-left">未归类</span>
                       <span className="cat-count">{uncollectedCount}</span>
-                    </button>
+                    </div>
                   )}
-                  {(bootstrap?.allCollections || []).length === 0 && !addingSidebarCol && (
+
+                  {allCollections.length === 0 && !addingSidebarCol && (
                     <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '2px 10px' }}>
                       点右上角 + 按游戏项目归档
                     </div>
@@ -943,7 +1345,7 @@ export const VaultApp: React.FC = () => {
               )}
             </div>
 
-            {/* Categories (non-empty highlighted, empty softly dimmed!) */}
+            {/* Categories */}
             <div>
               <div className="sidebar-section-title">
                 <button
@@ -1117,6 +1519,17 @@ export const VaultApp: React.FC = () => {
                     合集: {collectionFilter === '__uncollected__' ? '未归类' : collectionFilter} <X size={10} />
                   </span>
                 )}
+                {collectionFilter && collectionFilter !== '__uncollected__' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 23, fontSize: 11 }}
+                    onClick={() => setManageColModal({ open: true, focus: collectionFilter })}
+                    title="重命名、删除或管理此合集内的素材"
+                  >
+                    <Pencil size={10.5} /> 编辑此合集
+                  </button>
+                )}
                 {category !== 'all' && (
                   <span className="tag-chip active" onClick={() => setCategory('all')}>
                     {getCategoryShortLabel(category)} <X size={10} />
@@ -1155,6 +1568,7 @@ export const VaultApp: React.FC = () => {
                     type="button"
                     className={`seg-btn ${groupMode === 'grid' ? 'active' : ''}`}
                     onClick={() => setGroupMode('grid')}
+                    title="平铺网格视图"
                   >
                     <LayoutGrid size={12} />
                   </button>
@@ -1162,6 +1576,7 @@ export const VaultApp: React.FC = () => {
                     type="button"
                     className={`seg-btn ${groupMode === 'collection' ? 'active' : ''}`}
                     onClick={() => setGroupMode('collection')}
+                    title="按合集分组视图（支持拖拽跨合集移动）"
                   >
                     <FolderKanban size={12} />
                   </button>
@@ -1213,12 +1628,12 @@ export const VaultApp: React.FC = () => {
 
                   <div className="empty-tips">
                     <div className="empty-tip-pill">
-                      <strong>单图级序列帧</strong>
-                      每张精灵表独立保存列/行/FPS，封面图与不同帧数序列帧互不干扰
+                      <strong>全类型缩放与平移</strong>
+                      像素小图自动整数倍适应，交互 HTML / 视频 / 3D 均支持缩放与拖拽
                     </div>
                     <div className="empty-tip-pill">
-                      <strong>合集与一键导出</strong>
-                      按游戏项目归档，一键只拷贝引擎可用成品到 Godot/Unity 工程
+                      <strong>合集自由管理</strong>
+                      支持重命名/合并/删除合集，卡片菜单或直接拖拽即可跨合集移动素材
                     </div>
                     <div className="empty-tip-pill">
                       <strong>结构化 AI 参考</strong>
@@ -1238,62 +1653,245 @@ export const VaultApp: React.FC = () => {
               </div>
             ) : groupMode === 'collection' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-                {groupedByCollection.map(([colName, list]) => (
-                  <section key={colName} className="collection-group">
-                    <div className="collection-group-header">
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
-                        <FolderKanban size={14} style={{ color: 'var(--accent-text)' }} />
-                        {colName}
-                      </span>
-                      <span className="brand-count">{list.length}</span>
-                    </div>
-                    <div className="gallery-grid">{list.map(renderCard)}</div>
-                  </section>
-                ))}
+                {groupedByCollection.map(([colName, list]) => {
+                  const isRealCol = colName !== '未归类合集';
+                  const dropKey = isRealCol ? colName : '__uncollected__';
+                  const isDropHot = dropTargetCol === dropKey;
+                  const isRenaming = isRealCol && renamingCol === colName;
+                  const isDeleting = isRealCol && deletingCol === colName;
+
+                  return (
+                    <section
+                      key={colName}
+                      className={`collection-group ${isDropHot ? 'drop-target-group' : ''}`}
+                      onDragOver={(e) => {
+                        if (!isInternalAssetDrag(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (dropTargetCol !== dropKey) setDropTargetCol(dropKey);
+                      }}
+                      onDragLeave={(e) => {
+                        if (e.currentTarget === e.target && dropTargetCol === dropKey) setDropTargetCol(null);
+                      }}
+                      onDrop={(e) => void handleDropAssetsToCollection(e, dropKey)}
+                    >
+                      <div className="collection-group-header">
+                        {isRenaming ? (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1 }}>
+                            <input
+                              className="glass-input"
+                              style={{ height: 26, maxWidth: 240, padding: '0 8px', fontSize: 12.5 }}
+                              autoFocus
+                              value={renameColDraft}
+                              onChange={(e) => setRenameColDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  void handleRenameCollection(colName, renameColDraft);
+                                  setRenamingCol(null);
+                                }
+                                if (e.key === 'Escape') setRenamingCol(null);
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              style={{ height: 25 }}
+                              onClick={() => {
+                                void handleRenameCollection(colName, renameColDraft);
+                                setRenamingCol(null);
+                              }}
+                            >
+                              保存
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ height: 25 }}
+                              onClick={() => setRenamingCol(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : isDeleting ? (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flex: 1 }}>
+                            <span style={{ fontSize: 12, color: 'var(--danger-text)' }}>
+                              确认删除合集「{colName}」？（仅移除标签，保留全部素材）
+                            </span>
+                            <div style={{ display: 'flex', gap: 5 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ height: 24 }}
+                                onClick={() => setDeletingCol(null)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                style={{ height: 24 }}
+                                onClick={() => {
+                                  void handleDeleteCollection(colName);
+                                  setDeletingCol(null);
+                                }}
+                              >
+                                确认删除
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
+                              <FolderKanban size={14} style={{ color: isRealCol ? 'var(--accent-text)' : 'var(--text-muted)' }} />
+                              {colName}
+                              <span className="brand-count">{list.length}</span>
+                            </span>
+                            {isRealCol && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ height: 23, fontSize: 11 }}
+                                  onClick={() => setManageColModal({ open: true, focus: colName })}
+                                  title="勾选增删此合集里的素材"
+                                >
+                                  <ListChecks size={11} /> 管理素材
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ height: 23, fontSize: 11 }}
+                                  onClick={() => {
+                                    setDeletingCol(null);
+                                    setRenamingCol(colName);
+                                    setRenameColDraft(colName);
+                                  }}
+                                  title="重命名合集"
+                                >
+                                  <Pencil size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ height: 23, fontSize: 11, color: 'var(--danger-text)' }}
+                                  onClick={() => {
+                                    setRenamingCol(null);
+                                    setDeletingCol(colName);
+                                  }}
+                                  title="删除合集（不删素材）"
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      {list.length > 0 ? (
+                        <div className="gallery-grid">{list.map((a) => renderCard(a, isRealCol ? colName : undefined))}</div>
+                      ) : (
+                        <div className="empty-collection-dropzone">
+                          可将任意素材卡片拖拽到此区域，或点右上角「管理素材」加入
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
               </div>
             ) : (
-              <div className="gallery-grid">{filteredAssets.map(renderCard)}</div>
+              <div className="gallery-grid">{filteredAssets.map((a) => renderCard(a))}</div>
             )}
           </div>
 
-          {/* Floating Multi-Select Action Dock (AI Reference + Batch Collection Organize!) */}
+          {/* Floating Multi-Select Action Dock (AI Reference + Batch Add/Move/Remove Collections!) */}
           {pickedRefAssets.length > 0 && !(compact && selectedAsset) && (
             <div className="ref-dock" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
               {batchColOpen && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  {(bootstrap?.allCollections || []).map((col) => (
-                    <button
-                      key={col}
-                      type="button"
-                      className="tag-chip"
-                      onClick={() => void handleBatchAssignCollection(col)}
-                    >
-                      <FolderKanban size={10} /> {col}
-                    </button>
-                  ))}
-                  <div style={{ display: 'flex', gap: 5, flex: 1, minWidth: 140 }}>
-                    <input
-                      className="glass-input"
-                      style={{ height: 26, padding: '0 8px', fontSize: 11.5 }}
-                      placeholder="输入新合集名回车..."
-                      value={batchColDraft}
-                      onChange={(e) => setBatchColDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleBatchAssignCollection(batchColDraft);
-                        if (e.key === 'Escape') setBatchColOpen(false);
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ height: 26 }}
-                      onClick={() => void handleBatchAssignCollection(batchColDraft)}
-                    >
-                      归档
-                    </button>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <div className="segmented-toggle" style={{ padding: 2 }}>
+                      <button
+                        type="button"
+                        className={`seg-btn seg-btn-text ${batchColMode === 'add' ? 'active' : ''}`}
+                        onClick={() => setBatchColMode('add')}
+                      >
+                        加入合集
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn seg-btn-text ${batchColMode === 'move' ? 'active' : ''}`}
+                        onClick={() => setBatchColMode('move')}
+                      >
+                        移动到合集
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn seg-btn-text ${batchColMode === 'remove' ? 'active' : ''}`}
+                        onClick={() => setBatchColMode('remove')}
+                      >
+                        移出合集
+                      </button>
+                    </div>
+                    {batchColMode === 'remove' && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        style={{ height: 24, fontSize: 11 }}
+                        onClick={() => {
+                          void handleBatchCollectionOp(
+                            refIds,
+                            { clearCollections: true },
+                            '已将 {n} 项素材移出全部合集',
+                          );
+                          setBatchColOpen(false);
+                        }}
+                      >
+                        <FolderMinus size={11} /> 移出全部合集
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {(batchColMode === 'remove' ? batchRemovableCols : allCollections).map((col) => (
+                      <button
+                        key={col}
+                        type="button"
+                        className="tag-chip"
+                        onClick={() => void handleBatchDockCollectionClick(col)}
+                      >
+                        <FolderKanban size={10} /> {col}
+                      </button>
+                    ))}
+                    {batchColMode === 'remove' && batchRemovableCols.length === 0 && (
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>所选素材当前均未归属任何合集</span>
+                    )}
+                    {batchColMode !== 'remove' && (
+                      <div style={{ display: 'flex', gap: 5, flex: 1, minWidth: 150 }}>
+                        <input
+                          className="glass-input"
+                          style={{ height: 26, padding: '0 8px', fontSize: 11.5 }}
+                          placeholder={batchColMode === 'move' ? '输入新合集名并移动...' : '输入新合集名回车...'}
+                          value={batchColDraft}
+                          onChange={(e) => setBatchColDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void handleBatchDockCollectionClick(batchColDraft);
+                            if (e.key === 'Escape') setBatchColOpen(false);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          style={{ height: 26 }}
+                          onClick={() => void handleBatchDockCollectionClick(batchColDraft)}
+                        >
+                          {batchColMode === 'move' ? '移动' : '加入'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
+
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                 <div className="ref-dock-items">
                   <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>
@@ -1314,7 +1912,7 @@ export const VaultApp: React.FC = () => {
                     className={`btn btn-sm ${batchColOpen ? 'btn-primary' : ''}`}
                     onClick={() => setBatchColOpen((v) => !v)}
                   >
-                    <FolderKanban size={12} /> 归入合集
+                    <ArrowRightLeft size={12} /> 整理合集
                   </button>
                   <button type="button" className="btn btn-sm" onClick={() => setRefIds([])}>
                     清空
@@ -1341,7 +1939,7 @@ export const VaultApp: React.FC = () => {
             compact={compact}
             caps={caps}
             refPicked={refIds.includes(selectedAsset.id)}
-            allCollections={bootstrap?.allCollections || []}
+            allCollections={allCollections}
             allUsageTags={bootstrap?.allUsageTags || []}
             allStyleTags={bootstrap?.allStyleTags || []}
             allGenreTags={bootstrap?.allGenreTags || []}
@@ -1367,7 +1965,170 @@ export const VaultApp: React.FC = () => {
         )}
       </div>
 
-      {/* Drag Overlay */}
+      {/* Floating Card Collection Quick Menu (Zero clipping, works via Card button or Right-Click!) */}
+      {colMenu && colMenuAsset && (
+        <div className="popover-backdrop" onClick={() => setColMenu(null)}>
+          <div
+            className="col-quick-popover"
+            style={{
+              left: Math.max(12, Math.min(colMenu.x, window.innerWidth - 266)),
+              top: Math.max(12, Math.min(colMenu.y, window.innerHeight - 320)),
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="col-popover-head">
+              <span className="col-popover-title" title={colMenuAsset.name}>
+                合集 · {colMenuAsset.name}
+              </span>
+              <button
+                type="button"
+                className="col-mini-btn"
+                onClick={() => setColMenu(null)}
+                title="关闭"
+              >
+                <X size={12} />
+              </button>
+            </div>
+
+            {/* Checkboxes for all collections */}
+            <div className="col-popover-section">
+              <div className="col-popover-label">所属合集（点击勾选/移出）</div>
+              {allCollections.length === 0 ? (
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '3px 4px' }}>
+                  暂无合集，可在下方新建
+                </div>
+              ) : (
+                <div className="col-popover-list">
+                  {allCollections.map((col) => {
+                    const inCol = colMenuAsset.collections.includes(col);
+                    return (
+                      <button
+                        key={col}
+                        type="button"
+                        className={`col-popover-item ${inCol ? 'active' : ''}`}
+                        onClick={() => void handleToggleAssetCollection(colMenuAsset, col)}
+                      >
+                        <span className={`col-check-box ${inCol ? 'checked' : ''}`}>
+                          {inCol && <Check size={10} />}
+                        </span>
+                        <span className="col-popover-item-name">{col}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Atomic Move Actions (when asset is in a collection or viewing a collection) */}
+            {(colMenu.sourceCollection || colMenuAsset.collections.length > 0) && (
+              <div className="col-popover-section">
+                <div className="col-popover-label">
+                  {colMenu.sourceCollection ? `从「${colMenu.sourceCollection}」快捷移动` : '快捷移动 / 移出'}
+                </div>
+                <div className="col-popover-list">
+                  {allCollections
+                    .filter((c) => c !== colMenu.sourceCollection && !colMenuAsset.collections.includes(c))
+                    .slice(0, 5)
+                    .map((targetCol) => (
+                      <button
+                        key={`mv-${targetCol}`}
+                        type="button"
+                        className="col-popover-item"
+                        onClick={async () => {
+                          const fromCol = colMenu.sourceCollection || '*';
+                          await handleBatchCollectionOp(
+                            [colMenuAsset.id],
+                            { moveFromCollection: fromCol, moveToCollection: targetCol },
+                            `已将「${colMenuAsset.name}」移动到合集「${targetCol}」`,
+                          );
+                          setColMenu(null);
+                        }}
+                      >
+                        <ArrowRightLeft size={11} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
+                        <span className="col-popover-item-name">移至「{targetCol}」</span>
+                      </button>
+                    ))}
+                  <button
+                    type="button"
+                    className="col-popover-item danger"
+                    onClick={async () => {
+                      if (colMenu.sourceCollection) {
+                        await handleBatchCollectionOp(
+                          [colMenuAsset.id],
+                          { removeCollection: colMenu.sourceCollection },
+                          `已将「${colMenuAsset.name}」移出合集「${colMenu.sourceCollection}」`,
+                        );
+                      } else {
+                        await handleBatchCollectionOp(
+                          [colMenuAsset.id],
+                          { clearCollections: true },
+                          `已将「${colMenuAsset.name}」移出全部合集`,
+                        );
+                      }
+                      setColMenu(null);
+                    }}
+                  >
+                    <FolderMinus size={11} style={{ flexShrink: 0 }} />
+                    <span className="col-popover-item-name">
+                      {colMenu.sourceCollection ? `从「${colMenu.sourceCollection}」移出` : '移出全部合集'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Quick create & assign */}
+            <div style={{ display: 'flex', gap: 5, paddingTop: 2 }}>
+              <input
+                className="glass-input"
+                style={{ height: 27, padding: '0 8px', fontSize: 11.5 }}
+                placeholder="+ 新建合集并移入..."
+                value={colMenuNewName}
+                onChange={(e) => setColMenuNewName(e.target.value)}
+                onKeyDown={async (e) => {
+                  if (e.key === 'Enter' && colMenuNewName.trim()) {
+                    const target = colMenuNewName.trim();
+                    const fromCol = colMenu.sourceCollection;
+                    await handleBatchCollectionOp(
+                      [colMenuAsset.id],
+                      fromCol
+                        ? { moveFromCollection: fromCol, moveToCollection: target }
+                        : { addCollection: target },
+                      `已将「${colMenuAsset.name}」移入新合集「${target}」`,
+                    );
+                    setColMenuNewName('');
+                    setColMenu(null);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ height: 27, padding: '0 8px' }}
+                disabled={!colMenuNewName.trim()}
+                onClick={async () => {
+                  const target = colMenuNewName.trim();
+                  if (!target) return;
+                  const fromCol = colMenu.sourceCollection;
+                  await handleBatchCollectionOp(
+                    [colMenuAsset.id],
+                    fromCol
+                      ? { moveFromCollection: fromCol, moveToCollection: target }
+                      : { addCollection: target },
+                    `已将「${colMenuAsset.name}」移入新合集「${target}」`,
+                  );
+                  setColMenuNewName('');
+                  setColMenu(null);
+                }}
+              >
+                <Plus size={11} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drag Overlay (ONLY for external OS files!) */}
       {draggingOver && (
         <div className="drop-overlay">
           <Upload size={34} />
@@ -1379,10 +2140,26 @@ export const VaultApp: React.FC = () => {
       {/* Modals */}
       {showImport && (
         <ImportModal
+          allCollections={allCollections}
+          defaultCollection={collectionFilter}
           onClose={() => setShowImport(false)}
           onUploadFiles={handleUploadFiles}
           onImportPaths={handleImportPaths}
           onPickNative={handlePickNative}
+        />
+      )}
+
+      {manageColModal.open && (
+        <CollectionManageModal
+          collections={allCollections}
+          collectionCounts={bootstrap?.collectionCounts || {}}
+          assets={assets}
+          initialFocusCollection={manageColModal.focus}
+          onClose={() => setManageColModal({ open: false })}
+          onCreateCollection={handleCreateCollection}
+          onRenameCollection={handleRenameCollection}
+          onDeleteCollection={handleDeleteCollection}
+          onToggleAssetCollection={handleToggleAssetCollection}
         />
       )}
 

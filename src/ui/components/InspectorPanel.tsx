@@ -130,7 +130,14 @@ export const InspectorPanel: React.FC<Props> = ({
     setEditingSpec(false);
     setAddingCollection(false);
     setNewCollectionVal('');
-  }, [asset.id, asset.preview3dFile]);
+  }, [asset.id]);
+
+  // Keep preview focused on newly baked 3D preview without resetting open editors
+  useEffect(() => {
+    if (asset.preview3dFile) {
+      setActiveRelPath(asset.preview3dFile);
+    }
+  }, [asset.preview3dFile]);
 
   const activeFile = asset.files.find((f) => f.relPath === activeRelPath) || asset.files[0];
   const showcaseFiles = asset.files.filter((f) => f.role === 'showcase');
@@ -178,13 +185,30 @@ export const InspectorPanel: React.FC<Props> = ({
     setCustomInput({ group: null, value: '' });
   };
 
-  const handleSaveSpec = () => {
-    void onUpdate(asset.id, {
-      spec: specDraft,
-      sourceProjectPath: sourceProjDraft.trim(),
-    });
-    onToast('已保存技术规格与源工程关联');
+  const saveSpecFields = (showFeedback: boolean) => {
+    const cleanProj = sourceProjDraft.trim();
+    const curSpec = asset.spec || {};
+    const changed =
+      cleanProj !== (asset.sourceProjectPath || '') ||
+      (specDraft.baseSize || '') !== (curSpec.baseSize || '') ||
+      (specDraft.perspective || '') !== (curSpec.perspective || '') ||
+      (specDraft.facing || '') !== (curSpec.facing || '') ||
+      (specDraft.outline || '') !== (curSpec.outline || '') ||
+      (specDraft.anchors || '') !== (curSpec.anchors || '') ||
+      (specDraft.engineTarget || '') !== (curSpec.engineTarget || '');
+    if (changed) {
+      void onUpdate(asset.id, {
+        spec: specDraft,
+        sourceProjectPath: cleanProj,
+      });
+    }
+    if (showFeedback) {
+      onToast('已保存技术规格与源工程关联');
+    }
   };
+
+  const handleSaveSpec = () => saveSpecFields(true);
+  const handleBlurSpec = () => saveSpecFields(false);
 
   const handleAddColor = (hex: string) => {
     const upper = hex.toUpperCase();
@@ -556,20 +580,45 @@ export const InspectorPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Collections / Project Pack Picker */}
+        {/* Collections / Project Pack Picker (with clear remove X, add +, and quick atomic Move!) */}
         <div className="field-block">
           <div className="field-label">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <FolderKanban size={12} /> 所属合集 / 项目包
             </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-              onClick={() => setAddingCollection((v) => !v)}
-            >
-              <Plus size={11} /> 新建合集
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              {asset.collections.length > 0 && allCollections.some((c) => !asset.collections.includes(c)) && (
+                <select
+                  className="glass-select"
+                  style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                  value=""
+                  title="将此素材直接移动到另一个合集（替换当前合集）"
+                  onChange={(e) => {
+                    const target = e.target.value;
+                    if (!target) return;
+                    void onUpdate(asset.id, { collections: [target] });
+                    onToast(`已将「${asset.name}」移动到合集「${target}」`);
+                  }}
+                >
+                  <option value="">移动到...</option>
+                  {allCollections
+                    .filter((c) => !asset.collections.includes(c))
+                    .map((c) => (
+                      <option key={c} value={c}>
+                        移至「{c}」
+                      </option>
+                    ))}
+                </select>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                onClick={() => setAddingCollection((v) => !v)}
+              >
+                <Plus size={11} /> 新建合集
+              </button>
+            </div>
           </div>
           {addingCollection && (
             <div style={{ display: 'flex', gap: 6 }}>
@@ -606,10 +655,12 @@ export const InspectorPanel: React.FC<Props> = ({
                     key={col}
                     type="button"
                     className={`tag-chip ${on ? 'active' : ''}`}
+                    title={on ? `点击从合集「${col}」移出` : `点击加入合集「${col}」`}
                     onClick={() => toggleTag('collections', col)}
                   >
                     <FolderKanban size={10.5} />
                     {col}
+                    {on ? <X size={10} /> : <Plus size={9.5} style={{ opacity: 0.65 }} />}
                   </button>
                 );
               })
@@ -738,6 +789,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     placeholder="如 64x32 / 831x1216"
                     value={specDraft.baseSize || ''}
                     onChange={(e) => setSpecDraft((s) => ({ ...s, baseSize: e.target.value }))}
+                    onBlur={handleBlurSpec}
                   />
                 </div>
                 <div className="field-block">
@@ -748,6 +800,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     placeholder="如 Godot 4 / Unity"
                     value={specDraft.engineTarget || ''}
                     onChange={(e) => setSpecDraft((s) => ({ ...s, engineTarget: e.target.value }))}
+                    onBlur={handleBlurSpec}
                   />
                 </div>
                 <div className="field-block">
@@ -759,6 +812,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     placeholder="如 横版侧面"
                     value={specDraft.perspective || ''}
                     onChange={(e) => setSpecDraft((s) => ({ ...s, perspective: e.target.value }))}
+                    onBlur={handleBlurSpec}
                   />
                   <datalist id="vault-spec-perspectives">
                     {DEFAULT_PERSPECTIVES.map((p) => (
@@ -775,6 +829,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     placeholder="如 朝右"
                     value={specDraft.facing || ''}
                     onChange={(e) => setSpecDraft((s) => ({ ...s, facing: e.target.value }))}
+                    onBlur={handleBlurSpec}
                   />
                   <datalist id="vault-spec-facings">
                     {DEFAULT_FACINGS.map((f) => (
@@ -790,6 +845,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     placeholder="如 1px #101420"
                     value={specDraft.outline || ''}
                     onChange={(e) => setSpecDraft((s) => ({ ...s, outline: e.target.value }))}
+                    onBlur={handleBlurSpec}
                   />
                 </div>
                 <div className="field-block">
@@ -800,6 +856,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     placeholder="如 握把[18,19] 枪口[61,12]"
                     value={specDraft.anchors || ''}
                     onChange={(e) => setSpecDraft((s) => ({ ...s, anchors: e.target.value }))}
+                    onBlur={handleBlurSpec}
                   />
                 </div>
               </div>
@@ -811,6 +868,7 @@ export const InspectorPanel: React.FC<Props> = ({
                   placeholder="如 D:\Projects\astral-valkyrie-godot"
                   value={sourceProjDraft}
                   onChange={(e) => setSourceProjDraft(e.target.value)}
+                  onBlur={handleBlurSpec}
                 />
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

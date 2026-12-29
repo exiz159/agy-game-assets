@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Box,
   Check,
@@ -19,6 +19,7 @@ import type { AssetCategory, AssetItem } from '../../shared/types.js';
 import { buildPreviewHttpUrl, callAppTool } from '../bridge.js';
 
 const thumbCache = new Map<string, string>();
+export const ASSET_DRAG_MIME = 'application/x-game-asset-ids';
 
 interface Props {
   app: App;
@@ -26,9 +27,12 @@ interface Props {
   previewBaseUrl: string;
   selected: boolean;
   refPicked: boolean;
+  dragAssetIds: string[];
+  sourceCollection?: string;
   onSelect: () => void;
   onOpenLightbox: () => void;
   onToggleRef: (e: React.MouseEvent) => void;
+  onOpenCollectionMenu: (anchor: { x: number; y: number }, sourceCollection?: string) => void;
 }
 
 function renderCategoryIcon(cat: AssetCategory) {
@@ -56,19 +60,55 @@ export const AssetCard: React.FC<Props> = ({
   previewBaseUrl,
   selected,
   refPicked,
+  dragAssetIds,
+  sourceCollection,
   onSelect,
   onOpenLightbox,
   onToggleRef,
+  onOpenCollectionMenu,
 }) => {
   const [thumbSrc, setThumbSrc] = useState<string>('');
+  const [isDraggingCard, setIsDraggingCard] = useState(false);
+  const sheetCanvasRef = useRef<HTMLCanvasElement>(null);
+
   const previewFileObj = asset.files.find((f) => f.relPath === asset.previewFile);
   const isPreviewImage = previewFileObj?.kind === 'image';
   const isPreviewVideo = previewFileObj?.kind === 'video';
+  const previewSpriteCfg = asset.previewFile ? asset.spriteMap?.[asset.previewFile] : undefined;
+  const shouldCropFirstFrame = Boolean(
+    isPreviewImage &&
+      previewFileObj?.ext !== '.gif' &&
+      previewSpriteCfg?.enabled &&
+      (previewSpriteCfg.cols > 1 || previewSpriteCfg.rows > 1),
+  );
+
+  const loadBase64Fallback = async (cancelledRef?: { current: boolean }) => {
+    if (!asset.previewFile || !previewFileObj || previewFileObj.size > 6 * 1024 * 1024) return;
+    try {
+      const res = await callAppTool<{ mimeType: string; base64?: string }>(app, 'app_read_file_data', {
+        assetId: asset.id,
+        relPath: asset.previewFile,
+      });
+      if (cancelledRef?.current || !res.base64) return;
+      const dataUrl = `data:${res.mimeType};base64,${res.base64}`;
+      const cacheKey = `${asset.id}::${asset.previewFile}::${asset.updatedAt}::b64`;
+      thumbCache.set(cacheKey, dataUrl);
+      setThumbSrc(dataUrl);
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
-    let cancelled = false;
+    const cancelledRef = { current: false };
     if (!asset.previewFile || (!isPreviewImage && !isPreviewVideo)) {
       setThumbSrc('');
+      return;
+    }
+
+    const b64Key = `${asset.id}::${asset.previewFile}::${asset.updatedAt}::b64`;
+    if (thumbCache.has(b64Key)) {
+      setThumbSrc(thumbCache.get(b64Key) || '');
       return;
     }
 
@@ -85,49 +125,107 @@ export const AssetCard: React.FC<Props> = ({
       return;
     }
 
-    if (isPreviewImage && previewFileObj && previewFileObj.size <= 4 * 1024 * 1024) {
-      void (async () => {
-        try {
-          const res = await callAppTool<{ mimeType: string; base64?: string }>(app, 'app_read_file_data', {
-            assetId: asset.id,
-            relPath: asset.previewFile,
-          });
-          if (!cancelled && res.base64) {
-            const dataUrl = `data:${res.mimeType};base64,${res.base64}`;
-            thumbCache.set(cacheKey, dataUrl);
-            setThumbSrc(dataUrl);
-          }
-        } catch {
-          // ignore
-        }
-      })();
+    if (isPreviewImage) {
+      void loadBase64Fallback(cancelledRef);
     }
 
     return () => {
-      cancelled = true;
+      cancelledRef.current = true;
     };
   }, [app, asset.id, asset.previewFile, asset.updatedAt, previewBaseUrl, isPreviewImage, isPreviewVideo, previewFileObj]);
 
   const previewPixelated =
-    asset.category === 'pixel' || Boolean(asset.spriteMap?.[asset.previewFile]?.pixelated && asset.category === 'vfx');
+    asset.category === 'pixel' ||
+    Boolean(previewSpriteCfg?.pixelated && asset.category === 'vfx') ||
+    Boolean(previewFileObj?.width && previewFileObj?.height && Math.max(previewFileObj.width, previewFileObj.height) <= 128);
+
+  const isSmallImage = Boolean(
+    previewFileObj?.width && previewFileObj?.height && Math.max(previewFileObj.width, previewFileObj.height) <= 256,
+  );
+
+  // If the preview image itself is a raw horizontal/grid spritesheet (no dedicated cover PNG),
+  // render Frame 0 crisply on a canvas so it looks huge and recognizable instead of a thin sliver!
+  useEffect(() => {
+    if (!shouldCropFirstFrame || !thumbSrc || !previewSpriteCfg) return;
+    const canvas = sheetCanvasRef.current;
+    if (!canvas) return;
+    let cancelled = false;
+
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.onload = () => {
+      if (cancelled) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx || !im.naturalWidth || !im.naturalHeight) return;
+      const fw = im.naturalWidth / Math.max(1, previewSpriteCfg.cols);
+      const fh = im.naturalHeight / Math.max(1, previewSpriteCfg.rows);
+      const targetW = 240;
+      const targetH = 180;
+      canvas.width = targetW;
+      canvas.height = targetH;
+      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.imageSmoothingEnabled = !previewPixelated;
+      const rawScale = Math.min((targetW * 0.88) / fw, (targetH * 0.88) / fh);
+      const scale = previewPixelated && rawScale >= 1 ? Math.floor(rawScale) : rawScale;
+      const dw = Math.round(fw * scale);
+      const dh = Math.round(fh * scale);
+      ctx.drawImage(im, 0, 0, fw, fh, Math.round((targetW - dw) / 2), Math.round((targetH - dh) / 2), dw, dh);
+    };
+    im.onerror = () => {
+      if (!cancelled && !thumbSrc.startsWith('data:')) {
+        void loadBase64Fallback({ current: false });
+      }
+    };
+    im.src = thumbSrc;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldCropFirstFrame, thumbSrc, previewSpriteCfg?.cols, previewSpriteCfg?.rows, previewPixelated]);
+
   const tagsToShow = [...asset.usageTags, ...asset.styleTags].slice(0, 2);
+
+  const handleDragStart = (e: React.DragEvent) => {
+    setIsDraggingCard(true);
+    const ids = dragAssetIds.includes(asset.id) ? dragAssetIds : [asset.id];
+    const payload = JSON.stringify({ ids, sourceCollection: sourceCollection || '' });
+    e.dataTransfer.setData(ASSET_DRAG_MIME, payload);
+    e.dataTransfer.effectAllowed = 'copyMove';
+  };
 
   return (
     <div
-      className={`asset-card ${selected ? 'selected' : ''}`}
+      className={`asset-card ${selected ? 'selected' : ''} ${isDraggingCard ? 'dragging-card' : ''}`}
+      draggable
+      onDragStart={handleDragStart}
+      onDragEnd={() => setIsDraggingCard(false)}
       onClick={onSelect}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenCollectionMenu({ x: e.clientX, y: e.clientY }, sourceCollection);
+      }}
       onDoubleClick={(e) => {
         e.stopPropagation();
         onOpenLightbox();
       }}
     >
       <div className="asset-thumb-stage">
-        {thumbSrc && isPreviewImage ? (
+        {thumbSrc && isPreviewImage && shouldCropFirstFrame ? (
+          <canvas
+            ref={sheetCanvasRef}
+            className={`asset-thumb-canvas ${previewPixelated ? 'pixelated' : ''}`}
+          />
+        ) : thumbSrc && isPreviewImage ? (
           <img
             src={thumbSrc}
             alt={asset.name}
             loading="lazy"
-            className={`asset-thumb-img ${previewPixelated ? 'pixelated' : ''}`}
+            draggable={false}
+            onError={() => {
+              if (!thumbSrc.startsWith('data:')) void loadBase64Fallback();
+            }}
+            className={`asset-thumb-img ${previewPixelated ? 'pixelated' : ''} ${previewPixelated || isSmallImage ? 'thumb-upscale' : ''}`}
           />
         ) : thumbSrc && isPreviewVideo ? (
           <video
@@ -160,22 +258,36 @@ export const AssetCard: React.FC<Props> = ({
           type="button"
           className={`card-ref-toggle ${refPicked ? 'picked' : ''}`}
           onClick={onToggleRef}
-          title={refPicked ? '取消选中' : '加入多选（批量整理 / AI 参考）'}
+          title={refPicked ? '取消选中' : '加入多选（批量移动合集 / AI 参考）'}
         >
           {refPicked ? <Check size={13} /> : <Plus size={13} />}
         </button>
 
-        <button
-          type="button"
-          className="card-preview-btn"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenLightbox();
-          }}
-          title="放大全屏预览"
-        >
-          <Maximize2 size={11} /> 放大看
-        </button>
+        <div className="card-hover-actions">
+          <button
+            type="button"
+            className="card-preview-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenLightbox();
+            }}
+            title="放大全屏预览"
+          >
+            <Maximize2 size={11} /> 放大
+          </button>
+          <button
+            type="button"
+            className="card-preview-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              onOpenCollectionMenu({ x: rect.left, y: rect.bottom + 6 }, sourceCollection);
+            }}
+            title="加入、移动或移出合集（也可右键卡片或直接拖拽到左侧合集）"
+          >
+            <FolderKanban size={11} /> 合集
+          </button>
+        </div>
 
         {asset.favorite && <Star size={14} fill="currentColor" className="card-fav-dot" />}
       </div>
@@ -186,9 +298,19 @@ export const AssetCard: React.FC<Props> = ({
         </div>
         <div className="asset-card-tags">
           {asset.collections?.[0] && (
-            <span className="mini-tag mini-tag-collection" title={`合集：${asset.collections.join(' / ')}`}>
+            <span
+              className="mini-tag mini-tag-collection"
+              title={`合集：${asset.collections.join(' / ')}（点击管理合集归属）`}
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                onOpenCollectionMenu({ x: rect.left, y: rect.bottom + 6 }, sourceCollection || asset.collections[0]);
+              }}
+              style={{ cursor: 'pointer' }}
+            >
               <FolderKanban size={9.5} />
               {asset.collections[0]}
+              {asset.collections.length > 1 ? ` +${asset.collections.length - 1}` : ''}
             </span>
           )}
           {tagsToShow.map((t) => (

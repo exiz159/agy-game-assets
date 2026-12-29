@@ -4,14 +4,18 @@ import {
   Copy,
   ExternalLink,
   FolderOpen,
+  Hand,
   Maximize2,
+  MousePointerClick,
   Music,
   Pause,
   Play,
   RefreshCw,
   Repeat,
-  Sparkles,
+  RotateCcw,
   Wand2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import type { AssetFileInfo, AssetItem } from '../../shared/types.js';
@@ -27,6 +31,45 @@ interface Props {
   onGenerateBlendPreview: (blendRelPath: string) => Promise<void>;
   onOpenLocal: (mode: 'folder' | 'default' | 'blender' | 'godot', relPath?: string) => void;
   onToast: (msg: string) => void;
+}
+
+const HTML_MIN_ZOOM = 0.5;
+const HTML_MAX_ZOOM = 5;
+
+function clampSnapZoom(raw: number): number {
+  const clamped = Math.max(HTML_MIN_ZOOM, Math.min(HTML_MAX_ZOOM, Number(raw.toFixed(2))));
+  return Math.abs(clamped - 1) <= 0.03 ? 1 : clamped;
+}
+
+const SRCDOC_WHEEL_BRIDGE = `<script data-vault-wheel-bridge="1">
+(function(){
+  if (window.__vaultWheelBridge) return;
+  window.__vaultWheelBridge = true;
+  window.addEventListener('wheel', function(e){
+    var el = e.target;
+    while (el && el !== document.body && el !== document.documentElement) {
+      if (el instanceof Element) {
+        var cs = window.getComputedStyle(el);
+        var oy = cs.overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 4 && !e.ctrlKey) {
+          return;
+        }
+      }
+      el = el.parentElement;
+    }
+    e.preventDefault();
+    try {
+      window.parent.postMessage({ type: 'vault:iframe-wheel', deltaY: e.deltaY, ctrlKey: !!e.ctrlKey }, '*');
+    } catch (_) {}
+  }, { passive: false, capture: true });
+})();
+</script>`;
+
+function injectSrcDocWheelBridge(html: string): string {
+  if (!html || html.includes('data-vault-wheel-bridge="1"')) return html;
+  if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${SRCDOC_WHEEL_BRIDGE}\n</body>`);
+  if (/<\/html>/i.test(html)) return html.replace(/<\/html>/i, `${SRCDOC_WHEEL_BRIDGE}\n</html>`);
+  return `${html}\n${SRCDOC_WHEEL_BRIDGE}`;
 }
 
 export const MediaAndVfxViewer: React.FC<Props> = ({
@@ -48,11 +91,26 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   const [iframeKey, setIframeKey] = useState(0);
   const [bakingBlend, setBakingBlend] = useState(false);
 
+  // Universal stage zoom/pan for HTML iframes & Videos (works even on legacy HTML previews without built-in zoom!)
+  const [stageZoom, setStageZoom] = useState(1);
+  const [stagePan, setStagePan] = useState({ x: 0, y: 0 });
+  const [panMode, setPanMode] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [codeFontSize, setCodeFontSize] = useState(12);
+
+  const stageOverlayRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const videoStageRef = useRef<HTMLDivElement>(null);
+  const codeBoxRef = useRef<HTMLPreElement>(null);
+  const dragRef = useRef({ active: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [progress, setProgress] = useState(0);
   const [duration, setDuration] = useState(0);
+
+  const isPixelLikeHtml = asset.category === 'pixel' || asset.category === 'vfx';
 
   useEffect(() => {
     let cancelled = false;
@@ -63,11 +121,15 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     setPlaying(false);
     setProgress(0);
     setDuration(0);
+    setStageZoom(1);
+    setStagePan({ x: 0, y: 0 });
+    setPanMode(false);
 
     if (activeFile.kind === 'html') {
-      const url = buildPreviewHttpUrl(previewBaseUrl, asset.id, activeFile.relPath);
+      const base = buildPreviewHttpUrl(previewBaseUrl, asset.id, activeFile.relPath);
+      const url = base ? `${base}${base.includes('?') ? '&' : '?'}vault_preview=1` : '';
       setMediaUrl(url);
-      // Also prefetch HTML text so user can switch to inline srcDoc if needed or if localhost port is unavailable
+      // Prefetch HTML text (up to 6MB server-side) for seamless srcDoc fallback
       void (async () => {
         try {
           const res = await callAppTool<{ text?: string }>(app, 'app_read_file_data', {
@@ -76,7 +138,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
             asText: true,
           });
           if (!cancelled && res.text) {
-            setHtmlDoc(res.text);
+            setHtmlDoc(injectSrcDocWheelBridge(res.text));
             if (!url) setUseSrcDoc(true);
           }
         } catch {
@@ -140,29 +202,193 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     }
   }, [app, asset.id, activeFile.relPath, activeFile.kind, previewBaseUrl]);
 
+  // Unified mouse-wheel zoom across HTML iframes (via injected postMessage bridge),
+  // HTML pan overlay, Video stage, and Ctrl+Wheel on Code previews!
+  useEffect(() => {
+    if (activeFile.kind !== 'html') return;
+    const onMessage = (e: MessageEvent) => {
+      if (!e.data || e.data.type !== 'vault:iframe-wheel') return;
+      if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return;
+      const deltaY = Number(e.data.deltaY) || 0;
+      if (deltaY === 0) return;
+      const factor = deltaY < 0 ? 1.15 : 1 / 1.15;
+      setStageZoom((z) => {
+        const next = clampSnapZoom(z * factor);
+        if (next > 1) {
+          setPanMode(true);
+        } else {
+          setStagePan({ x: 0, y: 0 });
+          setPanMode(false);
+        }
+        return next;
+      });
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [activeFile.kind]);
+
+  useEffect(() => {
+    const el: HTMLElement | null =
+      activeFile.kind === 'html'
+        ? stageOverlayRef.current
+        : activeFile.kind === 'video'
+          ? videoStageRef.current
+          : activeFile.kind === 'code'
+            ? codeBoxRef.current
+            : null;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (activeFile.kind === 'code') {
+        if (!e.ctrlKey) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setCodeFontSize((s) => Math.max(10, Math.min(20, s + (e.deltaY < 0 ? 1 : -1))));
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      setStageZoom((z) => {
+        const next = clampSnapZoom(z * factor);
+        if (next <= 1) {
+          setStagePan({ x: 0, y: 0 });
+          setPanMode(false);
+        }
+        return next;
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [activeFile.kind, panMode, stageZoom]);
+
+  const applyStageZoom = (nextRaw: number) => {
+    const next = clampSnapZoom(nextRaw);
+    setStageZoom(next);
+    if (next > 1) {
+      setPanMode(true);
+    } else {
+      setStagePan({ x: 0, y: 0 });
+      setPanMode(false);
+    }
+  };
+
+  const resetStageView = () => {
+    setStageZoom(1);
+    setStagePan({ x: 0, y: 0 });
+    setPanMode(false);
+  };
+
+  const onPanPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: stagePan.x,
+      origY: stagePan.y,
+    };
+    setDragging(true);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+
+  const onPanPointerMove = (e: React.PointerEvent) => {
+    if (!dragRef.current.active) return;
+    setStagePan({
+      x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
+      y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+    });
+  };
+
+  const onPanPointerUp = (e: React.PointerEvent) => {
+    if (!dragRef.current.active) return;
+    dragRef.current.active = false;
+    setDragging(false);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
   if (activeFile.kind === 'html') {
+    // When zoomed out (<1), enlarge iframe virtual layout dimensions (100%/z) then scale down by z,
+    // so cramped HTML toolbars unwrap cleanly and give the canvas much more breathing room!
+    const isZoomOut = stageZoom < 0.999;
+    const iframeStyle: React.CSSProperties = isZoomOut
+      ? {
+          position: 'absolute',
+          top: '50%',
+          left: '50%',
+          width: `${(100 / stageZoom).toFixed(2)}%`,
+          height: `${(100 / stageZoom).toFixed(2)}%`,
+          transform: `translate(-50%, -50%) scale(${stageZoom})`,
+          transformOrigin: 'center center',
+          border: 'none',
+          background: '#070b14',
+        }
+      : {
+          width: '100%',
+          height: '100%',
+          transform:
+            stageZoom !== 1 || stagePan.x !== 0 || stagePan.y !== 0
+              ? `translate(${Math.round(stagePan.x)}px, ${Math.round(stagePan.y)}px) scale(${stageZoom})`
+              : undefined,
+          transformOrigin: 'center center',
+          border: 'none',
+          background: '#070b14',
+        };
+
+    const showPanCapture = panMode && stageZoom > 1;
+
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
-        <div className="preview-stage-surface bg-dark">
+        <div className={`preview-stage-surface bg-dark ${isPixelLikeHtml && stageZoom > 1 ? 'pixelated' : ''}`}>
           {!useSrcDoc && mediaUrl ? (
             <iframe
+              ref={iframeRef}
               key={`http-${iframeKey}`}
               src={mediaUrl}
               title={activeFile.name}
               sandbox="allow-scripts allow-same-origin allow-downloads"
-              style={{ width: '100%', height: '100%', border: 'none', background: '#070b14' }}
+              style={iframeStyle}
+              onError={() => {
+                if (htmlDoc) setUseSrcDoc(true);
+              }}
             />
           ) : htmlDoc ? (
             <iframe
+              ref={iframeRef}
               key={`doc-${iframeKey}`}
               srcDoc={htmlDoc}
               title={activeFile.name}
               sandbox="allow-scripts allow-downloads"
-              style={{ width: '100%', height: '100%', border: 'none', background: '#070b14' }}
+              style={iframeStyle}
             />
           ) : (
             <div style={{ padding: 18, textAlign: 'center', fontSize: 12, color: 'var(--text-secondary)' }}>
               正在载入实时预览...
+            </div>
+          )}
+
+          {/* Drag-pan + wheel-zoom capture layer when zoomed in (>100%) */}
+          {showPanCapture && (
+            <div
+              ref={stageOverlayRef}
+              className="html-pan-overlay"
+              style={{ cursor: dragging ? 'grabbing' : 'grab' }}
+              onPointerDown={onPanPointerDown}
+              onPointerMove={onPanPointerMove}
+              onPointerUp={onPanPointerUp}
+              onPointerCancel={onPanPointerUp}
+              onDoubleClick={resetStageView}
+              title="拖拽平移 · 滚轮继续缩放 · 双击重置 100%"
+            />
+          )}
+
+          {stageZoom !== 1 && (
+            <div className="stage-info-pill">
+              {Math.round(stageZoom * 100)}%
+              {stageZoom < 1 ? ' · 宽视野适配' : showPanCapture ? ' · 拖拽平移 / 滚轮缩放' : ' · 页面交互中'}
             </div>
           )}
 
@@ -172,11 +398,60 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
             </button>
           )}
         </div>
+
         <div className="stage-toolbar">
           <div className="stage-group">
-            <Sparkles size={13} style={{ color: 'var(--accent-text)' }} />
-            <span style={{ color: 'var(--text-secondary)' }}>实时交互预览</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => applyStageZoom(stageZoom / 1.25)}
+              title="缩小画布（<100% 自动扩展虚拟视野，适合工具栏较多的网页）"
+            >
+              <ZoomOut size={12} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={resetStageView}
+              title="点击恢复 100% 原始视野"
+              style={{ minWidth: 46 }}
+            >
+              {Math.round(stageZoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => applyStageZoom(stageZoom * 1.25)}
+              title="放大预览画布（所有交互 HTML 均支持）"
+            >
+              <ZoomIn size={12} />
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${Math.abs(stageZoom - 0.72) < 0.04 ? 'btn-primary' : ''}`}
+              onClick={() => (Math.abs(stageZoom - 0.72) < 0.04 ? resetStageView() : applyStageZoom(0.72))}
+              title="缩放到 72% 宽视野，防止狭小预览窗内底部控制栏遮挡素材"
+            >
+              宽视野
+            </button>
+            {stageZoom > 1 && (
+              <button
+                type="button"
+                className={`btn btn-sm ${panMode ? 'btn-primary' : ''}`}
+                onClick={() => setPanMode((v) => !v)}
+                title={panMode ? '当前为拖拽平移模式，点击切回点击页面内按钮' : '当前为页面交互模式，点击开启拖拽平移'}
+              >
+                {panMode ? <Hand size={11.5} /> : <MousePointerClick size={11.5} />}
+                {panMode ? '平移中' : '点选页内'}
+              </button>
+            )}
+            {(stageZoom !== 1 || stagePan.x !== 0 || stagePan.y !== 0) && (
+              <button type="button" className="btn btn-sm" onClick={resetStageView} title="重置缩放与位置">
+                <RotateCcw size={11.5} />
+              </button>
+            )}
           </div>
+
           <div className="stage-group">
             {htmlDoc && mediaUrl && (
               <button
@@ -188,11 +463,11 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
                 {useSrcDoc ? '切本地通道' : '切内嵌通道'}
               </button>
             )}
-            <button type="button" className="btn btn-sm" onClick={() => setIframeKey((k) => k + 1)}>
-              <RefreshCw size={12} /> 重载
+            <button type="button" className="btn btn-sm" onClick={() => setIframeKey((k) => k + 1)} title="重新加载预览">
+              <RefreshCw size={12} />
             </button>
             <button type="button" className="btn btn-sm" onClick={() => onOpenLocal('default', activeFile.relPath)}>
-              <ExternalLink size={12} /> 浏览器打开
+              <ExternalLink size={12} /> 浏览器
             </button>
           </div>
         </div>
@@ -201,9 +476,30 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   }
 
   if (activeFile.kind === 'video') {
+    const fallbackVideoToData = async () => {
+      if (mediaUrl.startsWith('data:')) return;
+      try {
+        const res = await callAppTool<{ mimeType: string; base64?: string }>(app, 'app_read_file_data', {
+          assetId: asset.id,
+          relPath: activeFile.relPath,
+        });
+        if (res.base64) setMediaUrl(`data:${res.mimeType};base64,${res.base64}`);
+      } catch {
+        // ignore
+      }
+    };
+
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
-        <div className="preview-stage-surface bg-dark">
+        <div
+          ref={videoStageRef}
+          className="preview-stage-surface bg-dark"
+          style={{ cursor: stageZoom > 1 ? (dragging ? 'grabbing' : 'grab') : 'default' }}
+          onPointerDown={stageZoom > 1 ? onPanPointerDown : undefined}
+          onPointerMove={stageZoom > 1 ? onPanPointerMove : undefined}
+          onPointerUp={stageZoom > 1 ? onPanPointerUp : undefined}
+          onPointerCancel={stageZoom > 1 ? onPanPointerUp : undefined}
+        >
           {mediaUrl ? (
             <video
               src={mediaUrl}
@@ -211,7 +507,16 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
               loop
               autoPlay
               muted
-              style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+              onError={() => void fallbackVideoToData()}
+              style={{
+                maxWidth: '100%',
+                maxHeight: '100%',
+                objectFit: 'contain',
+                transform:
+                  stageZoom !== 1 || stagePan.x !== 0 || stagePan.y !== 0
+                    ? `translate(${Math.round(stagePan.x)}px, ${Math.round(stagePan.y)}px) scale(${stageZoom})`
+                    : undefined,
+              }}
             />
           ) : (
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>载入视频预览中...</span>
@@ -223,7 +528,17 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           )}
         </div>
         <div className="stage-toolbar">
-          <span style={{ color: 'var(--text-secondary)' }}>{activeFile.name}</span>
+          <div className="stage-group">
+            <button type="button" className="btn btn-sm" onClick={() => applyStageZoom(stageZoom / 1.25)}>
+              <ZoomOut size={12} />
+            </button>
+            <button type="button" className="btn btn-sm" onClick={resetStageView} style={{ minWidth: 46 }}>
+              {Math.round(stageZoom * 100)}%
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => applyStageZoom(stageZoom * 1.25)}>
+              <ZoomIn size={12} />
+            </button>
+          </div>
           <button type="button" className="btn btn-sm" onClick={() => onOpenLocal('default', activeFile.relPath)}>
             <ExternalLink size={12} /> 外部播放
           </button>
@@ -368,7 +683,9 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
         <div style={{ position: 'relative', flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          <pre className="code-preview-box">{loading ? '读取代码中...' : textContent || '(空文件)'}</pre>
+          <pre ref={codeBoxRef} className="code-preview-box" style={{ fontSize: codeFontSize }}>
+            {loading ? '读取代码中...' : textContent || '(空文件)'}
+          </pre>
           {!fullscreen && onExpand && (
             <button type="button" className="stage-expand-btn" onClick={onExpand}>
               <Maximize2 size={12} /> 放大看代码
@@ -376,7 +693,25 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           )}
         </div>
         <div className="stage-toolbar">
-          <span style={{ color: 'var(--text-secondary)' }}>{activeFile.name}</span>
+          <div className="stage-group">
+            <span style={{ color: 'var(--text-secondary)' }}>{activeFile.name}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setCodeFontSize((s) => Math.max(10, s - 1))}
+              title="缩小字号"
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setCodeFontSize((s) => Math.min(18, s + 1))}
+              title="放大字号"
+            >
+              A+
+            </button>
+          </div>
           <div className="stage-group">
             <button
               type="button"

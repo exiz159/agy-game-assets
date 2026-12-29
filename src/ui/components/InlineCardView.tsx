@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { FolderOpen, Layers, Sparkles } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { getCategoryLabel } from '../../shared/taxonomy.js';
@@ -14,8 +14,25 @@ interface Props {
 }
 
 export const InlineCardView: React.FC<Props> = ({ app, title, subtitle, assets, previewBaseUrl }) => {
+  const [fallbackSrcs, setFallbackSrcs] = useState<Record<string, string>>({});
+
   const openFolder = (assetId: string) => {
     void callAppTool(app, 'app_open_local', { assetId, mode: 'folder' });
+  };
+
+  const loadFallback = async (a: AssetItem) => {
+    if (!a.previewFile || fallbackSrcs[a.id]) return;
+    try {
+      const res = await callAppTool<{ mimeType: string; base64?: string }>(app, 'app_read_file_data', {
+        assetId: a.id,
+        relPath: a.previewFile,
+      });
+      if (res.base64) {
+        setFallbackSrcs((prev) => ({ ...prev, [a.id]: `data:${res.mimeType};base64,${res.base64}` }));
+      }
+    } catch {
+      // ignore
+    }
   };
 
   return (
@@ -38,9 +55,11 @@ export const InlineCardView: React.FC<Props> = ({ app, title, subtitle, assets, 
         <div className="inline-card-grid">
           {assets.map((a) => {
             const imgUrl =
-              a.previewFile && previewBaseUrl ? buildPreviewHttpUrl(previewBaseUrl, a.id, a.previewFile) : '';
+              fallbackSrcs[a.id] ||
+              (a.previewFile && previewBaseUrl ? buildPreviewHttpUrl(previewBaseUrl, a.id, a.previewFile) : '');
             const previewObj = a.files.find((f) => f.relPath === a.previewFile);
             const isImg = previewObj?.kind === 'image';
+            const isPixel = a.category === 'pixel' || a.category === 'vfx';
             return (
               <div key={a.id} className="asset-card" style={{ cursor: 'default' }}>
                 <div className="asset-thumb-stage" style={{ aspectRatio: '16 / 10' }}>
@@ -48,7 +67,8 @@ export const InlineCardView: React.FC<Props> = ({ app, title, subtitle, assets, 
                     <img
                       src={imgUrl}
                       alt={a.name}
-                      className={`asset-thumb-img ${a.category === 'pixel' ? 'pixelated' : ''}`}
+                      onError={() => void loadFallback(a)}
+                      className={`asset-thumb-img ${isPixel ? 'pixelated thumb-upscale' : ''}`}
                     />
                   ) : (
                     <div className="asset-thumb-placeholder">

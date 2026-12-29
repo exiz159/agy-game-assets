@@ -3,23 +3,21 @@ import { FolderPlus, Upload, X } from 'lucide-react';
 import { CATEGORIES } from '../../shared/taxonomy.js';
 import type { AssetCategory } from '../../shared/types.js';
 
+interface ImportMetaParams {
+  name?: string;
+  category?: AssetCategory;
+  collections?: string[];
+  sourceTool?: string;
+  notes?: string;
+}
+
 interface Props {
+  allCollections: string[];
+  defaultCollection?: string;
   onClose: () => void;
-  onUploadFiles: (params: {
-    name?: string;
-    category?: AssetCategory;
-    sourceTool?: string;
-    notes?: string;
-    files: Array<{ relPath: string; base64: string }>;
-  }) => Promise<void>;
-  onImportPaths: (params: {
-    paths: string[];
-    name?: string;
-    category?: AssetCategory;
-    sourceTool?: string;
-    notes?: string;
-  }) => Promise<void>;
-  onPickNative: (kind: 'files' | 'folder') => Promise<void>;
+  onUploadFiles: (params: ImportMetaParams & { files: Array<{ relPath: string; base64: string }> }) => Promise<void>;
+  onImportPaths: (params: ImportMetaParams & { paths: string[] }) => Promise<void>;
+  onPickNative: (kind: 'files' | 'folder', meta?: ImportMetaParams) => Promise<void>;
 }
 
 async function fileToBase64(file: File): Promise<string> {
@@ -34,6 +32,8 @@ async function fileToBase64(file: File): Promise<string> {
 }
 
 export const ImportModal: React.FC<Props> = ({
+  allCollections,
+  defaultCollection,
   onClose,
   onUploadFiles,
   onImportPaths,
@@ -41,12 +41,23 @@ export const ImportModal: React.FC<Props> = ({
 }) => {
   const [name, setName] = useState('');
   const [category, setCategory] = useState<string>('');
+  const [collection, setCollection] = useState(
+    defaultCollection && defaultCollection !== '__uncollected__' ? defaultCollection : '',
+  );
   const [sourceTool, setSourceTool] = useState('');
   const [notes, setNotes] = useState('');
   const [pathInput, setPathInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const buildMeta = (): ImportMetaParams => ({
+    name: name.trim() || undefined,
+    category: (category as AssetCategory) || undefined,
+    collections: collection.trim() ? [collection.trim()] : undefined,
+    sourceTool: sourceTool.trim() || undefined,
+    notes: notes.trim() || undefined,
+  });
 
   const handleBrowserFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -60,10 +71,7 @@ export const ImportModal: React.FC<Props> = ({
         payload.push({ relPath: rel, base64 });
       }
       await onUploadFiles({
-        name: name.trim() || undefined,
-        category: (category as AssetCategory) || undefined,
-        sourceTool: sourceTool.trim() || undefined,
-        notes: notes.trim() || undefined,
+        ...buildMeta(),
         files: payload,
       });
       onClose();
@@ -87,11 +95,8 @@ export const ImportModal: React.FC<Props> = ({
     setErr('');
     try {
       await onImportPaths({
+        ...buildMeta(),
         paths,
-        name: name.trim() || undefined,
-        category: (category as AssetCategory) || undefined,
-        sourceTool: sourceTool.trim() || undefined,
-        notes: notes.trim() || undefined,
       });
       onClose();
     } catch (e) {
@@ -105,7 +110,7 @@ export const ImportModal: React.FC<Props> = ({
     setBusy(true);
     setErr('');
     try {
-      await onPickNative(kind);
+      await onPickNative(kind, buildMeta());
       onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -184,14 +189,31 @@ export const ImportModal: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="field-block">
-          <div className="field-label">来源工具（可选）</div>
-          <input
-            className="glass-input"
-            placeholder="如 ComfyUI / Blender / Aseprite / 外部资源"
-            value={sourceTool}
-            onChange={(e) => setSourceTool(e.target.value)}
-          />
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="field-block">
+            <div className="field-label">归入合集（可选）</div>
+            <input
+              list="import-collections-list"
+              className="glass-input"
+              placeholder="选已有合集或输新合集名"
+              value={collection}
+              onChange={(e) => setCollection(e.target.value)}
+            />
+            <datalist id="import-collections-list">
+              {allCollections.map((c) => (
+                <option key={c} value={c} />
+              ))}
+            </datalist>
+          </div>
+          <div className="field-block">
+            <div className="field-label">来源工具（可选）</div>
+            <input
+              className="glass-input"
+              placeholder="如 ComfyUI / Blender / Aseprite"
+              value={sourceTool}
+              onChange={(e) => setSourceTool(e.target.value)}
+            />
+          </div>
         </div>
 
         <div className="field-block">

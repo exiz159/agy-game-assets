@@ -4,7 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
-import { Grid3x3, Maximize2, Pause, Play, RotateCcw, Sun, Box, RefreshCw } from 'lucide-react';
+import { Grid3x3, Maximize2, Pause, Play, RotateCcw, Sun, Box, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { base64ToArrayBuffer, callAppTool } from '../bridge.js';
 
@@ -83,6 +83,9 @@ export const Model3DViewer: React.FC<Props> = ({ app, assetId, relPath, ext, ful
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
+    controls.minDistance = 0.35;
+    controls.maxDistance = 18;
+    controls.zoomSpeed = 1.15;
     controls.autoRotate = autoRotate;
     controls.autoRotateSpeed = 1.6;
     controlsRef.current = controls;
@@ -96,6 +99,25 @@ export const Model3DViewer: React.FC<Props> = ({ app, assetId, relPath, ext, ful
     rim.position.set(0, 4, -5);
     scene.add(hemi, key, fill, rim);
     lightsRef.current = { hemi, key, fill, rim };
+    if (lightPreset === 'warm') {
+      hemi.color.setHex(0xfef3c7);
+      hemi.intensity = 0.9;
+      key.color.setHex(0xffedd5);
+      key.intensity = 2.1;
+      fill.color.setHex(0xfdba74);
+      fill.intensity = 0.7;
+      rim.color.setHex(0xfbbf24);
+      rim.intensity = 0.8;
+    } else if (lightPreset === 'night') {
+      hemi.color.setHex(0x3b82f6);
+      hemi.intensity = 0.55;
+      key.color.setHex(0x93c5fd);
+      key.intensity = 1.35;
+      fill.color.setHex(0x6366f1);
+      fill.intensity = 0.65;
+      rim.color.setHex(0x22d3ee);
+      rim.intensity = 1.4;
+    }
 
     const grid = new THREE.GridHelper(6, 12, 0x64748b, 0x334155);
     const gridMat = grid.material as THREE.Material;
@@ -315,6 +337,16 @@ export const Model3DViewer: React.FC<Props> = ({ app, assetId, relPath, ext, ful
     setAnimPlaying(true);
   };
 
+  const dollyCamera = (factor: number) => {
+    const ctrl = controlsRef.current;
+    if (!ctrl) return;
+    const offset = ctrl.object.position.clone().sub(ctrl.target);
+    const nextLen = Math.max(ctrl.minDistance, Math.min(ctrl.maxDistance, offset.length() * factor));
+    offset.setLength(nextLen);
+    ctrl.object.position.copy(ctrl.target).add(offset);
+    ctrl.update();
+  };
+
   const resetCamera = () => {
     const ctrl = controlsRef.current;
     if (!ctrl) return;
@@ -412,6 +444,12 @@ export const Model3DViewer: React.FC<Props> = ({ app, assetId, relPath, ext, ful
           </button>
           <button type="button" className="btn btn-sm" onClick={cycleLight} title="切换打光">
             <Sun size={12} /> {lightPreset === 'studio' ? '棚拍光' : lightPreset === 'warm' ? '暖光' : '暗夜光'}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => dollyCamera(1.25)} title="拉远镜头">
+            <ZoomOut size={12} />
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => dollyCamera(0.8)} title="拉近镜头">
+            <ZoomIn size={12} />
           </button>
           <button type="button" className="btn btn-sm" onClick={resetCamera} title="重置视角">
             <RotateCcw size={12} />
