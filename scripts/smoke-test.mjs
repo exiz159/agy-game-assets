@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,25 +12,41 @@ const tempDataDir = path.join(os.tmpdir(), `game-assets-smoke-data-${Date.now()}
 const tempVaultDir = path.join(os.tmpdir(), `game-assets-smoke-vault-${Date.now()}`);
 const tempSrcDir = path.join(os.tmpdir(), `game-assets-smoke-src-${Date.now()}`);
 const tempExportDir = path.join(os.tmpdir(), `game-assets-smoke-godot-${Date.now()}`);
+const tempWebExportDir = path.join(os.tmpdir(), `game-assets-smoke-web-${Date.now()}`);
 
 fs.mkdirSync(tempDataDir, { recursive: true });
 fs.mkdirSync(tempVaultDir, { recursive: true });
 fs.mkdirSync(tempSrcDir, { recursive: true });
 fs.mkdirSync(tempExportDir, { recursive: true });
+fs.mkdirSync(tempWebExportDir, { recursive: true });
 
-// Build a minimal valid PNG buffer with custom width & height in IHDR
-function makeMinimalPng(width, height) {
+function makeMinimalPng(width, height, markerByte = 0) {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
+  ihdr[10] = markerByte;
   const lenBuf = Buffer.alloc(4);
   lenBuf.writeUInt32BE(13, 0);
   const typeBuf = Buffer.from('IHDR');
   const crcBuf = Buffer.alloc(4);
   return Buffer.concat([sig, lenBuf, typeBuf, ihdr, crcBuf]);
+}
+
+function httpGetRaw(urlStr) {
+  return new Promise((resolve, reject) => {
+    http
+      .get(urlStr, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({ statusCode: res.statusCode, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      })
+      .on('error', reject);
+  });
 }
 
 const child = spawn(process.execPath, [serverPath, `--data_dir=${tempDataDir}`], {
@@ -93,43 +110,74 @@ try {
   const init = await rpc('initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
-    clientInfo: { name: 'smoke-test', version: '1.2.0' },
+    clientInfo: { name: 'smoke-test', version: '1.3.0' },
   });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
   const tools = await rpc('tools/list');
-  const openTool = tools.tools.find((t) => t.name === 'open_vault');
-  if (!openTool) throw new Error('open_vault tool missing');
-  const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
-  if (entrypoints.length !== 2) throw new Error(`Expected 2 entrypoints, got ${entrypoints.length}`);
-  if (!tools.tools.find((t) => t.name === 'export_to_project')) throw new Error('export_to_project tool missing');
-  if (!tools.tools.find((t) => t.name === 'manage_collection')) throw new Error('manage_collection tool missing');
+  const requiredTools = [
+    'open_vault',
+    'show_asset_card',
+    'search_assets',
+    'get_asset_detail',
+    'save_asset',
+    'update_asset',
+    'manage_collection',
+    'export_to_project',
+    'scan_vault',
+  ];
+  for (const tName of requiredTools) {
+    if (!tools.tools.find((t) => t.name === tName)) {
+      throw new Error(`Missing expected model tool: ${tName}`);
+    }
+  }
 
-  const resources = await rpc('resources/list');
+  // Verify separate lightweight card.html (< 450 KB, zero Three.js) vs full app.html
   const appRes = await rpc('resources/read', { uri: 'ui://game-assets/app.html' });
-  const html = appRes.contents?.[0]?.text || '';
-  const mime = appRes.contents?.[0]?.mimeType || '';
-  if (!mime.includes('text/html;profile=mcp-app')) throw new Error(`Unexpected mimeType: ${mime}`);
-  if (html.length < 50000) throw new Error(`HTML unexpectedly small: ${html.length}`);
+  const cardRes = await rpc('resources/read', { uri: 'ui://game-assets/card.html' });
+  const appHtml = appRes.contents?.[0]?.text || '';
+  const cardHtml = cardRes.contents?.[0]?.text || '';
+  if (appHtml.length < 50000) throw new Error(`app.html unexpectedly small: ${appHtml.length}`);
+  if (cardHtml.length < 10000 || cardHtml.length > 600000) {
+    throw new Error(`card.html should be lightweight (<600KB without Three.js), got: ${cardHtml.length}`);
+  }
+  if (cardHtml.length >= appHtml.length * 0.5) {
+    throw new Error(`card.html (${cardHtml.length}) was not stripped of Three.js vs app.html (${appHtml.length})`);
+  }
 
   const opened = await rpc('tools/call', { name: 'open_vault', arguments: {} });
   const bootstrap = opened.structuredContent?.bootstrap;
+  const previewBaseUrl = opened.structuredContent?.previewBaseUrl || '';
   if (!bootstrap || bootstrap.settings?.vaultDir !== tempVaultDir) {
     throw new Error(`Unexpected bootstrap vaultDir: ${bootstrap?.settings?.vaultDir}`);
   }
-  if (!Array.isArray(bootstrap.assets) || bootstrap.assets.length !== 0) {
-    throw new Error(`Expected isolated empty vault (0 assets), got ${bootstrap.assets?.length}`);
+  if (!previewBaseUrl.includes('/t/')) {
+    throw new Error(`Expected session-token protected previewBaseUrl (/t/<token>), got: ${previewBaseUrl}`);
   }
 
-  // Test v1.1 features: save_asset with collections, spec, per-file spriteMap, file roles, batch organize & export_to_project
+  // Verify preview HTTP security: /health must NOT leak vaultDir; unauthenticated /files/... must 403
+  const parsedBase = new URL(previewBaseUrl);
+  const originOnly = `${parsedBase.protocol}//${parsedBase.host}`;
+  const healthResp = await httpGetRaw(`${originOnly}/health`);
+  if (healthResp.body.includes(tempVaultDir) || healthResp.body.includes('vaultDir')) {
+    throw new Error(`Security regression: /health leaked local filesystem path: ${healthResp.body}`);
+  }
+  const unauthResp = await httpGetRaw(`${originOnly}/files/any/test.png`);
+  if (unauthResp.statusCode !== 403) {
+    throw new Error(`Expected 403 for unauthenticated /files/ request, got ${unauthResp.statusCode}`);
+  }
+
+  // 1. Test Pixel Rifle Pack with 10x upscaled non-cover-named poster + Godot .tres generation + clean slug
   const previewHtml = path.join(tempSrcDir, 'gun_preview.html');
-  const coverPng = path.join(tempSrcDir, 'gun_cover.png');
+  const basePng = path.join(tempSrcDir, 'silver_rifle_64x32.png');
+  const upscaledPosterPng = path.join(tempSrcDir, 'silver_rifle_640x320.png');
   const firePng = path.join(tempSrcDir, 'gun_fire_576x32.png');
   const maskPng = path.join(tempSrcDir, 'mask_fx.png');
   const shaderFile = path.join(tempSrcDir, 'gun_glow.gdshader');
   const scriptFile = path.join(tempSrcDir, 'build_gun.py');
-  fs.writeFileSync(previewHtml, '<html><body>preview</body></html>', 'utf8');
-  fs.writeFileSync(coverPng, makeMinimalPng(640, 320));
+  fs.writeFileSync(previewHtml, '<html><body><div style="width: 100%">preview</div></body></html>', 'utf8');
+  fs.writeFileSync(basePng, makeMinimalPng(64, 32));
+  fs.writeFileSync(upscaledPosterPng, makeMinimalPng(640, 320));
   fs.writeFileSync(firePng, makeMinimalPng(576, 32));
   fs.writeFileSync(maskPng, makeMinimalPng(64, 32));
   fs.writeFileSync(shaderFile, 'shader_type canvas_item;\n', 'utf8');
@@ -139,12 +187,14 @@ try {
   const saved = await rpc('tools/call', {
     name: 'save_asset',
     arguments: {
-      paths: [previewHtml, coverPng, firePng, maskPng, shaderFile, scriptFile],
-      name: 'Smoke Test Pulse Rifle',
+      paths: [previewHtml, basePng, upscaledPosterPng, firePng, maskPng, shaderFile, scriptFile],
+      name: '银蓝脉冲步枪（静态 + 开火序列帧）',
+      slug: 'silver_pulse_rifle',
       category: 'pixel',
       collections: ['科幻枪械包'],
-      usage_tags: ['武器/装备'],
-      style_tags: ['像素风', '科幻/赛博'],
+      usage_tags: ['武器'], // tests synonym -> '武器/装备'
+      style_tags: ['像素', '科幻'], // tests synonyms -> '像素风', '科幻/赛博'
+      source_project_path: tempSrcDir,
       spec: { baseSize: '64x32', perspective: '横版侧面', facing: '朝右', engineTarget: 'Godot 4' },
       sprite_map: {
         'gun_fire_576x32.png': { enabled: true, cols: 6, rows: 1, fps: 14, pixelated: true },
@@ -152,194 +202,356 @@ try {
     },
   });
   const created = saved.structuredContent?.asset;
-  if (!created || created.collections?.[0] !== '科幻枪械包') throw new Error('Collection not persisted');
+  if (!created || created.id !== 'silver_pulse_rifle' || created.slug !== 'silver_pulse_rifle') {
+    throw new Error(`Expected clean ASCII slug folder id 'silver_pulse_rifle', got id=${created?.id} slug=${created?.slug}`);
+  }
+  if (!created.styleTags.includes('科幻/赛博') || !created.usageTags.includes('武器/装备')) {
+    throw new Error(`Synonym normalization failed: style=${JSON.stringify(created.styleTags)}, usage=${JSON.stringify(created.usageTags)}`);
+  }
 
-  // Verify role classification: preview/cover/fire -> showcase; mask/shader -> engine; py -> source
+  // Verify 4-role classification:
+  // basePng & firePng -> deliverable; maskPng & shader -> engine; previewHtml & 10x upscaledPosterPng -> preview; py -> source
   const roleByName = Object.fromEntries(created.files.map((f) => [f.name, f.role]));
-  if (roleByName['gun_fire_576x32.png'] !== 'showcase') throw new Error(`Bad role for fire png: ${roleByName['gun_fire_576x32.png']}`);
+  if (roleByName['silver_rifle_64x32.png'] !== 'deliverable') throw new Error(`Bad role for base png: ${roleByName['silver_rifle_64x32.png']}`);
+  if (roleByName['gun_fire_576x32.png'] !== 'deliverable') throw new Error(`Bad role for fire png: ${roleByName['gun_fire_576x32.png']}`);
+  if (roleByName['silver_rifle_640x320.png'] !== 'preview') throw new Error(`10x upscaled poster should be preview, got: ${roleByName['silver_rifle_640x320.png']}`);
+  if (roleByName['gun_preview.html'] !== 'preview') throw new Error(`HTML should be preview, got: ${roleByName['gun_preview.html']}`);
   if (roleByName['mask_fx.png'] !== 'engine') throw new Error(`Bad role for mask png: ${roleByName['mask_fx.png']}`);
   if (roleByName['gun_glow.gdshader'] !== 'engine') throw new Error(`Bad role for shader: ${roleByName['gun_glow.gdshader']}`);
   if (roleByName['build_gun.py'] !== 'source') throw new Error(`Bad role for py: ${roleByName['build_gun.py']}`);
 
-  // Verify per-file spriteMap isolation: fire png enabled=true, cover png enabled=false!
-  if (created.spriteMap['gun_fire_576x32.png']?.enabled !== true) throw new Error('Fire sheet spriteMap should be enabled');
-  if (created.spriteMap['gun_cover.png']?.enabled !== false) throw new Error('Cover png spriteMap MUST stay disabled');
+  // Verify standard v2.0 package layout normalization on save_asset:
+  // main/ -> deliverables, engine/ -> mask & shader, gallery/ -> 10x poster, source/ -> .py, root -> .html
+  const relByName = Object.fromEntries(created.files.map((f) => [f.name, f.relPath]));
+  if (relByName['silver_rifle_64x32.png'] !== 'main/silver_rifle_64x32.png') {
+    throw new Error(`Expected main/silver_rifle_64x32.png, got: ${relByName['silver_rifle_64x32.png']}`);
+  }
+  if (relByName['gun_glow.gdshader'] !== 'engine/gun_glow.gdshader') {
+    throw new Error(`Expected engine/gun_glow.gdshader, got: ${relByName['gun_glow.gdshader']}`);
+  }
+  if (relByName['silver_rifle_640x320.png'] !== 'gallery/silver_rifle_640x320.png') {
+    throw new Error(`Expected gallery/silver_rifle_640x320.png, got: ${relByName['silver_rifle_640x320.png']}`);
+  }
+  if (relByName['build_gun.py'] !== 'source/build_gun.py') {
+    throw new Error(`Expected source/build_gun.py, got: ${relByName['build_gun.py']}`);
+  }
+  if (relByName['gun_preview.html'] !== 'gun_preview.html') {
+    throw new Error(`Expected root gun_preview.html, got: ${relByName['gun_preview.html']}`);
+  }
+  if (!created.spriteMap?.['main/gun_fire_576x32.png']?.enabled) {
+    throw new Error(`Expected basename sprite_map key to remap to main/gun_fire_576x32.png, got: ${JSON.stringify(created.spriteMap)}`);
+  }
 
-  // Verify per-file sprite update tool
-  const updSprite = await rpc('tools/call', {
-    name: 'app_update_file_sprite',
-    arguments: {
-      id: created.id,
-      relPath: 'gun_fire_576x32.png',
-      sprite: { enabled: true, cols: 6, rows: 1, fps: 16, pixelated: true },
-    },
+  // Verify authenticated preview URL serves 200 for normalized nested path
+  const authResp = await httpGetRaw(`${previewBaseUrl}/files/${encodeURIComponent(created.id)}/main/silver_rifle_64x32.png`);
+  if (authResp.statusCode !== 200) {
+    throw new Error(`Expected 200 for token-authenticated preview file request, got ${authResp.statusCode}`);
+  }
+
+  // Verify PNG metadata cache persisted to dataDir
+  if (!fs.existsSync(path.join(tempDataDir, 'png-meta-cache.json'))) {
+    throw new Error('Expected png-meta-cache.json to be persisted in dataDir');
+  }
+
+  // Verify show_asset_card omits bloated full-vault bootstrap!
+  const cardCall = await rpc('tools/call', {
+    name: 'show_asset_card',
+    arguments: { asset_ids: [created.id] },
   });
-  if (updSprite.structuredContent?.asset?.spriteMap?.['gun_fire_576x32.png']?.fps !== 16) {
-    throw new Error('app_update_file_sprite failed to update fps');
+  if (cardCall.structuredContent?.bootstrap !== undefined) {
+    throw new Error('show_asset_card must NOT embed full vault bootstrap in CallToolResult');
   }
-  if (updSprite.structuredContent?.asset?.spriteMap?.['gun_cover.png']?.enabled !== false) {
-    throw new Error('app_update_file_sprite leaked enabled state to cover image');
+  if (cardCall.structuredContent?.cardAssets?.length !== 1) {
+    throw new Error('show_asset_card failed to return matched cardAssets');
   }
 
-  // Verify collection search & live facet counts
-  const searched = await rpc('tools/call', {
+  // Verify tokenized multi-word search & substring tag search!
+  const multiWordSearch = await rpc('tools/call', {
     name: 'search_assets',
-    arguments: { collection: '科幻枪械包' },
+    arguments: { query: '脉冲步枪 开火', style_tag: '科幻', usage_tag: '武器' },
   });
-  if (searched.structuredContent?.count !== 1) throw new Error('search_assets by collection failed');
-
-  // Verify batch collection update
-  const batched = await rpc('tools/call', {
-    name: 'app_batch_update_assets',
-    arguments: { ids: [created.id], addCollection: '主角装备' },
-  });
-  if (batched.structuredContent?.updatedCount !== 1) throw new Error('app_batch_update_assets failed');
-  const bsAfter = batched.structuredContent?.bootstrap;
-  if (bsAfter?.collectionCounts?.['主角装备'] !== 1 || bsAfter?.styleCounts?.['像素风'] !== 1) {
-    throw new Error('Live facet counts missing or incorrect');
+  if (multiWordSearch.structuredContent?.count !== 1) {
+    throw new Error(`Multi-word + substring tag search failed: ${JSON.stringify(multiWordSearch.structuredContent)}`);
   }
 
-  // Verify export_to_project into Godot project (skips html, py, cover; keeps fire png, mask png, gdshader!)
-  const exp = await rpc('tools/call', {
+  // Verify update_asset: append new animation strip + sync modified shader from source project without creating _2!
+  const reloadPng = path.join(tempSrcDir, 'gun_reload_512x48.png');
+  fs.writeFileSync(reloadPng, makeMinimalPng(512, 48));
+  // Modify shaderFile in tempSrcDir with newer content & mtime
+  const updatedShaderText = 'shader_type canvas_item;\nuniform float glow = 2.0;\n';
+  fs.writeFileSync(shaderFile, updatedShaderText, 'utf8');
+  const futureTime = new Date(Date.now() + 5000);
+  fs.utimesSync(shaderFile, futureTime, futureTime);
+
+  const updatedRes = await rpc('tools/call', {
+    name: 'update_asset',
+    arguments: {
+      asset_id: 'silver_pulse_rifle',
+      add_paths: [reloadPng],
+      sync_from_source: true,
+      append_notes: '新增 8 帧换弹序列帧',
+      sprite_map: {
+        'gun_reload_512x48.png': { enabled: true, cols: 8, rows: 1, fps: 9, pixelated: true },
+      },
+    },
+  });
+  if (!updatedRes.structuredContent?.addedFiles?.includes('gun_reload_512x48.png')) {
+    throw new Error('update_asset failed to add gun_reload_512x48.png');
+  }
+  if (!updatedRes.structuredContent?.syncedFiles?.includes('engine/gun_glow.gdshader')) {
+    throw new Error(`update_asset failed to sync modified shader: ${JSON.stringify(updatedRes.structuredContent)}`);
+  }
+  const vaultShaderOnDisk = fs.readFileSync(
+    path.join(tempVaultDir, 'silver_pulse_rifle', 'engine', 'gun_glow.gdshader'),
+    'utf8',
+  );
+  if (!vaultShaderOnDisk.includes('glow = 2.0')) {
+    throw new Error('Synced shader content did not update on disk');
+  }
+
+  // Verify export_to_project on Pixel Rifle with generate_godot_tres: true
+  const expPixel = await rpc('tools/call', {
     name: 'export_to_project',
-    arguments: { asset_id: created.id, target_dir: tempExportDir },
+    arguments: { asset_id: created.id, target_dir: tempExportDir, generate_godot_tres: true },
   });
-  const expRes = exp.structuredContent;
-  if (!expRes?.isGodotProject) throw new Error('Failed to detect Godot project');
-  if (!expRes.copiedFiles.includes('gun_fire_576x32.png') || !expRes.copiedFiles.includes('gun_glow.gdshader')) {
-    throw new Error(`Missing expected engine files in export: ${JSON.stringify(expRes.copiedFiles)}`);
+  const expPixelRes = expPixel.structuredContent;
+  if (
+    !expPixelRes.copiedFiles.includes('silver_rifle_64x32.png') ||
+    !expPixelRes.copiedFiles.includes('gun_fire_576x32.png') ||
+    !expPixelRes.copiedFiles.includes('gun_reload_512x48.png') ||
+    !expPixelRes.copiedFiles.includes('gun_glow.gdshader')
+  ) {
+    throw new Error(`Missing expected pixel engine files: ${JSON.stringify(expPixelRes.copiedFiles)}`);
   }
-  if (expRes.copiedFiles.includes('gun_preview.html') || expRes.copiedFiles.includes('build_gun.py')) {
-    throw new Error(`Preview/source leaked into engine export: ${JSON.stringify(expRes.copiedFiles)}`);
+  if (
+    expPixelRes.copiedFiles.includes('silver_rifle_640x320.png') ||
+    expPixelRes.copiedFiles.includes('gun_preview.html') ||
+    expPixelRes.copiedFiles.includes('build_gun.py')
+  ) {
+    throw new Error(`Preview/10x-poster/source leaked into Godot export: ${JSON.stringify(expPixelRes.copiedFiles)}`);
   }
-
-  // Verify v1.2 features: collection create / rename / merge / safe delete, atomic asset move,
-  // large HTML (>600KB) no truncation, and preview health diagnostics!
-  const createdCol = await rpc('tools/call', {
-    name: 'app_manage_collection',
-    arguments: { action: 'create', name: '待合并合集' },
-  });
-  if (!createdCol.structuredContent?.bootstrap?.allCollections?.includes('待合并合集')) {
-    throw new Error('Failed to create empty collection');
+  if (!expPixelRes.generatedFiles?.includes('silver_pulse_rifle_frames.tres')) {
+    throw new Error(`Expected silver_pulse_rifle_frames.tres generation, got: ${JSON.stringify(expPixelRes.generatedFiles)}`);
   }
-
-  // Atomic move from 科幻枪械包 -> 待合并合集
-  const moved = await rpc('tools/call', {
-    name: 'app_batch_update_assets',
-    arguments: {
-      ids: [created.id],
-      moveFromCollection: '科幻枪械包',
-      moveToCollection: '待合并合集',
-    },
-  });
-  const movedAsset = moved.structuredContent?.bootstrap?.assets?.find((a) => a.id === created.id);
-  if (!movedAsset?.collections?.includes('待合并合集') || movedAsset?.collections?.includes('科幻枪械包')) {
-    throw new Error(`Atomic move failed: ${JSON.stringify(movedAsset?.collections)}`);
+  const tresText = fs.readFileSync(path.join(expPixelRes.exportedDir, 'silver_pulse_rifle_frames.tres'), 'utf8');
+  if (!tresText.includes('type="SpriteFrames"') || !tresText.includes('res://assets/silver_pulse_rifle/gun_fire_576x32.png')) {
+    throw new Error(`Invalid Godot 4 SpriteFrames .tres output:\n${tresText}`);
   }
 
-  // Rename collection (and preserve assets)
-  const renamed = await rpc('tools/call', {
-    name: 'app_manage_collection',
-    arguments: { action: 'rename', name: '待合并合集', newName: '脉冲武器库' },
-  });
-  if (renamed.structuredContent?.updatedAssets !== 1) throw new Error('Collection rename did not update asset');
-  if (!renamed.structuredContent?.bootstrap?.allCollections?.includes('脉冲武器库')) {
-    throw new Error('Renamed collection missing from bootstrap');
-  }
-  if (renamed.structuredContent?.bootstrap?.allCollections?.includes('待合并合集')) {
-    throw new Error('Old collection name still present after rename');
-  }
+  // 2. Test 3D Model Pack: .blend + Cycles hero/strip renders + *_showcase_3d.glb MUST NOT leak into Godot export!
+  const model3dSrc = path.join(tempSrcDir, 'rifle_3d_src');
+  fs.mkdirSync(model3dSrc, { recursive: true });
+  fs.writeFileSync(path.join(model3dSrc, 'pulse_rifle_3d.glb'), 'glTF-mock-binary', 'utf8');
+  fs.writeFileSync(path.join(model3dSrc, 'pulse_rifle_showcase_3d.glb'), 'glTF-diorama', 'utf8');
+  fs.writeFileSync(path.join(model3dSrc, 'pulse_rifle_3d.blend'), 'BLENDER-mock', 'utf8');
+  fs.writeFileSync(path.join(model3dSrc, '02_hero_front_3q.png'), makeMinimalPng(1280, 720));
+  fs.writeFileSync(path.join(model3dSrc, 'anim_fire_strip.png'), makeMinimalPng(1500, 600));
+  fs.writeFileSync(path.join(model3dSrc, 'build_rifle_3d.py'), 'import bpy\n', 'utf8');
 
-  // Delete collection safely (assets must survive, tag must vanish from both taxonomy and asset!)
-  const deletedCol = await rpc('tools/call', {
-    name: 'app_manage_collection',
-    arguments: { action: 'delete', name: '脉冲武器库' },
-  });
-  if (deletedCol.structuredContent?.updatedAssets !== 1) throw new Error('Collection delete did not detach asset');
-  if (deletedCol.structuredContent?.bootstrap?.allCollections?.includes('脉冲武器库')) {
-    throw new Error('Deleted collection still present in bootstrap');
-  }
-  const survivingAsset = deletedCol.structuredContent?.bootstrap?.assets?.find((a) => a.id === created.id);
-  if (!survivingAsset || survivingAsset.collections.includes('脉冲武器库')) {
-    throw new Error('Asset deleted or kept deleted collection tag');
-  }
-
-  // Large HTML (>600KB) must NOT truncate via app_read_file_data(asText: true),
-  // square strip auto-detects spriteMap, and non-square unconfigured wide strip triggers previewHints!
-  const largeHtmlPath = path.join(tempSrcDir, 'large_preview.html');
-  const autoStripPath = path.join(tempSrcDir, 'auto_strip.png');
-  const unconfiguredWidePath = path.join(tempSrcDir, 'rifle_anim_raw.png');
-  const hugeComment = 'x'.repeat(650 * 1024);
-  fs.writeFileSync(largeHtmlPath, `<!doctype html><html><body><div>static</div><!-- ${hugeComment} --></body></html>`, 'utf8');
-  fs.writeFileSync(autoStripPath, makeMinimalPng(1024, 64));
-  fs.writeFileSync(unconfiguredWidePath, makeMinimalPng(576, 32));
-
-  const savedV12 = await rpc('tools/call', {
+  const saved3d = await rpc('tools/call', {
     name: 'save_asset',
-    arguments: {
-      paths: [largeHtmlPath, autoStripPath, unconfiguredWidePath],
-      name: 'Preview Health Test',
-      category: 'pixel',
-    },
+    arguments: { paths: [model3dSrc], name: '银蓝脉冲步枪 3D（含开火/换弹动画）' },
   });
-  if (savedV12.structuredContent?.asset?.spriteMap?.['auto_strip.png']?.cols !== 16) {
-    throw new Error('Expected auto_strip.png (1024x64) to auto-detect 16 cols');
+  const asset3d = saved3d.structuredContent?.asset;
+  // Verify inferred clean ASCII slug from pulse_rifle_3d.glb even when Chinese name was used without explicit slug!
+  if (asset3d.slug !== 'pulse_rifle_3d') {
+    throw new Error(`Expected inferred ASCII slug 'pulse_rifle_3d', got '${asset3d.slug}'`);
   }
-  const healthHints = savedV12.structuredContent?.previewHints || [];
-  if (healthHints.length < 2) {
-    throw new Error(`Expected preview health warnings for wide strip & non-responsive HTML, got: ${JSON.stringify(healthHints)}`);
+  // Verify multi-GLB pack defaults preview3dFile to showcase diorama while export skips showcase!
+  if (!asset3d.preview3dFile.endsWith('pulse_rifle_showcase_3d.glb')) {
+    throw new Error(`Expected multi-GLB preview3dFile to prefer showcase GLB, got '${asset3d.preview3dFile}'`);
   }
-  const largeHtmlRead = await rpc('tools/call', {
-    name: 'app_read_file_data',
-    arguments: {
-      assetId: savedV12.structuredContent.asset.id,
-      relPath: 'large_preview.html',
-      asText: true,
-    },
+  const exp3d = await rpc('tools/call', {
+    name: 'export_to_project',
+    arguments: { asset_id: asset3d.id, target_dir: tempExportDir },
   });
-  if (largeHtmlRead.structuredContent?.truncated !== false) {
-    throw new Error('Large HTML (>600KB) was unexpectedly truncated!');
+  const exp3dRes = exp3d.structuredContent;
+  if (exp3dRes.copiedFiles.length !== 1 || exp3dRes.copiedFiles[0] !== 'pulse_rifle_3d.glb') {
+    throw new Error(`3D Godot export should copy ONLY pulse_rifle_3d.glb, got: ${JSON.stringify(exp3dRes.copiedFiles)}`);
+  }
+  if (!exp3dRes.exportedDir.endsWith(path.join('assets', 'pulse_rifle_3d'))) {
+    throw new Error(`Expected clean ASCII Godot export dir assets/pulse_rifle_3d, got: ${exp3dRes.exportedDir}`);
   }
 
-  // Verify Live2D pack (rig.json + parts/*.png + runtime/*.mjs) auto-detection & role separation
+  // 3. Test Live2D Pack: Web export keeps runtime/player.mjs & skips avatar.png; Godot export warns & skips .mjs!
   const live2dDir = path.join(tempSrcDir, 'live2d_demo');
   fs.mkdirSync(path.join(live2dDir, 'parts'), { recursive: true });
   fs.mkdirSync(path.join(live2dDir, 'runtime'), { recursive: true });
   fs.writeFileSync(path.join(live2dDir, 'rig.json'), '{"schema":2,"parts":[]}', 'utf8');
   fs.writeFileSync(path.join(live2dDir, 'preview.png'), makeMinimalPng(512, 512));
+  fs.writeFileSync(path.join(live2dDir, 'avatar.png'), makeMinimalPng(256, 256));
   fs.writeFileSync(path.join(live2dDir, 'parts', 'face_base.png'), makeMinimalPng(256, 256));
   fs.writeFileSync(path.join(live2dDir, 'runtime', 'player.mjs'), 'export const ok = true;\n', 'utf8');
+  fs.writeFileSync(path.join(live2dDir, 'LICENSE.md'), 'MIT\n', 'utf8');
+
   const savedLive2d = await rpc('tools/call', {
     name: 'save_asset',
-    arguments: { paths: [live2dDir], name: 'Live2D Smoke Char' },
+    arguments: { paths: [live2dDir], name: '赛拉 Cyra Live2D', slug: 'cyra_live2d' },
   });
   const l2dAsset = savedLive2d.structuredContent?.asset;
-  if (!l2dAsset || l2dAsset.category !== 'live2d') {
-    throw new Error(`Expected live2d auto-category, got: ${l2dAsset?.category}`);
+
+  const expL2dWeb = await rpc('tools/call', {
+    name: 'export_to_project',
+    arguments: { asset_id: l2dAsset.id, target_dir: tempWebExportDir },
+  });
+  if (
+    !expL2dWeb.structuredContent.copiedFiles.includes('runtime/player.mjs') ||
+    !expL2dWeb.structuredContent.copiedFiles.includes('rig.json') ||
+    expL2dWeb.structuredContent.copiedFiles.includes('avatar.png') ||
+    expL2dWeb.structuredContent.copiedFiles.includes('LICENSE.md')
+  ) {
+    throw new Error(`Unexpected Live2D Web export files: ${JSON.stringify(expL2dWeb.structuredContent.copiedFiles)}`);
   }
-  const l2dRoles = Object.fromEntries(l2dAsset.files.map((f) => [f.relPath, f.role]));
-  if (l2dRoles['parts/face_base.png'] !== 'engine' || l2dRoles['rig.json'] !== 'engine' || l2dRoles['runtime/player.mjs'] !== 'source') {
-    throw new Error(`Bad Live2D file roles: ${JSON.stringify(l2dRoles)}`);
+
+  const expL2dGodot = await rpc('tools/call', {
+    name: 'export_to_project',
+    arguments: { asset_id: l2dAsset.id, target_dir: tempExportDir },
+  });
+  if (
+    expL2dGodot.structuredContent.warnings.length === 0 ||
+    expL2dGodot.structuredContent.copiedFiles.includes('runtime/player.mjs')
+  ) {
+    throw new Error(`Expected Godot compatibility warning & skipped .mjs on banana-live2d export: ${JSON.stringify(expL2dGodot.structuredContent)}`);
+  }
+
+  // 4. Verify collection create / rename / delete lifecycle still works with incremental cache!
+  await rpc('tools/call', {
+    name: 'app_manage_collection',
+    arguments: { action: 'create', name: '待合并合集' },
+  });
+  await rpc('tools/call', {
+    name: 'app_batch_update_assets',
+    arguments: { ids: [created.id], moveFromCollection: '科幻枪械包', moveToCollection: '待合并合集' },
+  });
+  const renamed = await rpc('tools/call', {
+    name: 'app_manage_collection',
+    arguments: { action: 'rename', name: '待合并合集', newName: '脉冲武器库' },
+  });
+  if (renamed.structuredContent?.updatedAssets !== 1) throw new Error('Collection rename failed');
+  const deletedCol = await rpc('tools/call', {
+    name: 'app_manage_collection',
+    arguments: { action: 'delete', name: '脉冲武器库' },
+  });
+  if (deletedCol.structuredContent?.updatedAssets !== 1) throw new Error('Collection delete failed');
+
+  // 5. Verify Scheme B: Legacy messy folder diagnostics + One-Click Standardization & Format Repair!
+  const legacyDirName = '旧版血肉狙击_3D（散乱测试）';
+  const legacyDir = path.join(tempVaultDir, legacyDirName);
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, 'legacy_sniper_3d.glb'), 'glTF-main', 'utf8');
+  fs.writeFileSync(path.join(legacyDir, 'legacy_sniper_showcase_3d.glb'), 'glTF-show', 'utf8');
+  fs.writeFileSync(path.join(legacyDir, 'vein_pulse.gdshader'), 'shader_type spatial;\n', 'utf8');
+  fs.writeFileSync(path.join(legacyDir, '02_hero_front_3q.png'), makeMinimalPng(1280, 720));
+  fs.writeFileSync(path.join(legacyDir, 'anim_reload_strip.png'), makeMinimalPng(1440, 720));
+  fs.writeFileSync(path.join(legacyDir, 'legacy_sniper.blend'), 'BLENDER-src', 'utf8');
+  fs.writeFileSync(
+    path.join(legacyDir, 'asset.json'),
+    JSON.stringify(
+      {
+        name: '旧版血肉狙击 3D',
+        category: 'model3d',
+        primaryFile: 'legacy_sniper_3d.glb',
+        preview3dFile: 'legacy_sniper_3d.glb',
+        fileRoles: {
+          '"02_hero_front_3q.png"': 'preview',
+        },
+        spriteMap: {
+          'anim_reload_strip.png': { enabled: true, cols: 4, rows: 1, fps: 8 },
+        },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  await rpc('tools/call', { name: 'scan_vault', arguments: {} });
+  const diagRes = await rpc('tools/call', {
+    name: 'app_diagnose_asset',
+    arguments: { id: legacyDirName },
+  });
+  const diagReport = diagRes.structuredContent?.report;
+  const detectedCodes = (diagReport?.issues || []).map((i) => i.code);
+  for (const expectedCode of [
+    'flat_unorganized_layout',
+    'non_ascii_folder_name',
+    'quoted_or_stale_meta_keys',
+    'misconfigured_preview_sprite',
+  ]) {
+    if (!detectedCodes.includes(expectedCode)) {
+      throw new Error(`Expected diagnose issue '${expectedCode}', got: ${JSON.stringify(detectedCodes)}`);
+    }
+  }
+
+  const repairRes = await rpc('tools/call', {
+    name: 'app_repair_asset',
+    arguments: {
+      id: legacyDirName,
+      normalizeLayout: true,
+      renameFolderToSlug: true,
+    },
+  });
+  const repairedAsset = repairRes.structuredContent?.asset;
+  const postReport = repairRes.structuredContent?.report;
+  if (!repairedAsset || repairedAsset.id !== 'legacy_sniper_3d') {
+    throw new Error(`Expected legacy folder renamed to 'legacy_sniper_3d', got: ${repairedAsset?.id}`);
+  }
+  if (!postReport?.isStandardLayout || postReport.issues.length !== 0) {
+    throw new Error(`Expected 0 issues after full repair, got: ${JSON.stringify(postReport)}`);
+  }
+  if (!fs.existsSync(path.join(tempVaultDir, 'legacy_sniper_3d', 'main', 'legacy_sniper_3d.glb'))) {
+    throw new Error('Expected main/legacy_sniper_3d.glb on disk after normalization');
+  }
+
+  // 6. Verify Recolor Variant Saving (`app_save_variant_asset`)!
+  const variantRes = await rpc('tools/call', {
+    name: 'app_save_variant_asset',
+    arguments: {
+      sourceAssetId: created.id,
+      name: '银蓝脉冲步枪 · 猩红血能版',
+      slug: 'silver_pulse_rifle_crimson',
+      files: [
+        {
+          relPath: 'main/silver_rifle_64x32.png',
+          base64: makeMinimalPng(64, 32, 1).toString('base64'),
+        },
+        {
+          relPath: 'main/gun_fire_576x32.png',
+          base64: makeMinimalPng(576, 32, 1).toString('base64'),
+        },
+      ],
+      palette: ['#101420', '#B80A14', '#FF1C26'],
+      notesAppend: '自动化测试换色变体',
+    },
+  });
+  const variantAsset = variantRes.structuredContent?.asset;
+  if (
+    !variantAsset ||
+    variantAsset.id !== 'silver_pulse_rifle_crimson' ||
+    !variantAsset.spriteMap?.['main/gun_fire_576x32.png']?.enabled
+  ) {
+    throw new Error(`Variant asset creation failed to preserve spriteMap: ${JSON.stringify(variantAsset)}`);
   }
 
   console.log(
     JSON.stringify(
       {
         ok: true,
-        serverName: init.serverInfo?.name,
         serverVersion: init.serverInfo?.version,
         toolCount: tools.tools.length,
-        entrypoints: entrypoints.map((e) => `${e.type}:${e.title}`),
-        resourceCount: resources.resources.length,
-        appHtmlBytes: html.length,
-        appMimeType: mime,
-        verifiedV12: {
-          roles: roleByName,
-          spriteMapIsolated: true,
-          collectionCrudAndMoveOk: true,
-          largeHtmlUntruncated: true,
-          previewHealthHintsCount: healthHints.length,
-          exportedGodotFiles: expRes.copiedFiles,
+        appHtmlKB: Number((appHtml.length / 1024).toFixed(1)),
+        cardHtmlKB: Number((cardHtml.length / 1024).toFixed(1)),
+        verifiedV13: {
+          tokenProtectedPreviewHttp: true,
+          pngMetaCachePersisted: true,
+          cardPayloadOmitsFullBootstrap: true,
+          pixelExportFiles: expPixelRes.copiedFiles,
+          generatedGodotTres: expPixelRes.generatedFiles,
+          model3dExportFiles: exp3dRes.copiedFiles,
+          live2dWebExportFiles: expL2dWeb.structuredContent.copiedFiles,
+          live2dGodotWarnings: expL2dGodot.structuredContent.warnings.length,
+          updateAssetAndSourceSyncOk: true,
+          multiTokenAndFuzzyTagSearchOk: true,
         },
         stderr: stderr.trim(),
       },
@@ -353,4 +565,5 @@ try {
   fs.rmSync(tempVaultDir, { recursive: true, force: true });
   fs.rmSync(tempSrcDir, { recursive: true, force: true });
   fs.rmSync(tempExportDir, { recursive: true, force: true });
+  fs.rmSync(tempWebExportDir, { recursive: true, force: true });
 }

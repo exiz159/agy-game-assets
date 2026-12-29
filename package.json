@@ -1,6 +1,6 @@
 {
   "name": "agy-game-assets",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,10 +9,10 @@
     "type": "git",
     "url": "https://github.com/exiz159/agy-game-assets.git"
   },
-  "description": "游戏素材库 (Game Asset Vault) — 简约透明渐变质感的 Antigravity 本地游戏素材与参考工作台插件，支持像素序列帧、2D立绘/场景/物品、Live2D、3D模型旋转预览、特效实时运行、音效试听与一键设为AI参考。",
+  "description": "游戏素材库 (Game Asset Vault v2.0) — 简约透明渐变质感的 Antigravity 本地游戏素材工作台插件，支持标准目录模板与旧素材一键标准化归整修复、中文语义四区自适应调试台（多动作/子模型/形态键/挂点准星）、库内像素无损换色与 3D 材质微调另存变体、四角色无污染导出。",
   "scripts": {
     "dev:ui": "vite",
-    "build:ui": "vite build",
+    "build:ui": "vite build && vite build --config vite.card.config.ts",
     "build:server": "node scripts/build-server.mjs",
     "build": "pnpm run build:ui && pnpm run build:server",
     "typecheck": "tsc --noEmit",

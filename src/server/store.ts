@@ -114,6 +114,10 @@ export class SettingsStore {
     return dir;
   }
 
+  getDataDir(): string {
+    return this.dataDir;
+  }
+
   getSettings(): VaultSettings {
     return {
       ...this.settings,

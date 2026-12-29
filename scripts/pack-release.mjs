@@ -28,7 +28,7 @@ function copyRecursive(src, dest) {
   }
 }
 
-const requiredBuildFiles = ['server.mjs', 'app.html'];
+const requiredBuildFiles = ['server.mjs', 'app.html', 'card.html'];
 for (const file of requiredBuildFiles) {
   const full = path.join(distDir, file);
   if (!fs.existsSync(full)) {

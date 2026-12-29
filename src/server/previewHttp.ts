@@ -1,10 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { AssetFileInfo, AssetSpec, SpriteConfig } from '../shared/types.js';
 import { AssetVault, getMimeType } from './vault.js';
 
-export const PREVIEW_PORT = 47892;
+export const PREVIEW_PORTS = [47892, 47893, 47894, 47895, 47896];
 
 const IFRAME_WHEEL_BRIDGE_SCRIPT = `<script data-vault-wheel-bridge="1">
 (function(){
@@ -41,31 +42,36 @@ export function injectIframeWheelBridge(html: string): string {
   return `${html}\n${IFRAME_WHEEL_BRIDGE_SCRIPT}`;
 }
 
+/**
+ * Local preview HTTP server protected by a per-process cryptographic token prefix (`/t/<token>/files/...`)
+ * and multi-port fallback (`47892..47896`) so multi-window instances never collide or leak local paths.
+ */
 export class LocalPreviewServer {
   private server: http.Server | null = null;
   private boundUrl = '';
+  private readonly sessionToken = crypto.randomBytes(16).toString('hex');
 
   constructor(private readonly vault: AssetVault) {}
 
-  async start(): Promise<string> {
-    if (this.server) return this.boundUrl;
+  private createServerInstance(): http.Server {
+    const tokenPrefix = `/t/${this.sessionToken}/files/`;
 
-    const srv = http.createServer((req, res) => {
+    return http.createServer((req, res) => {
       try {
-        const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${PREVIEW_PORT}`);
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
         if (reqUrl.pathname === '/health') {
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-          res.end(JSON.stringify({ ok: true, vaultDir: this.vault.getVaultDir() }));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
           return;
         }
 
-        if (!reqUrl.pathname.startsWith('/files/')) {
-          res.writeHead(404);
-          res.end('Not Found');
+        if (!reqUrl.pathname.startsWith(tokenPrefix)) {
+          res.writeHead(403);
+          res.end('Forbidden');
           return;
         }
 
-        const rest = reqUrl.pathname.slice('/files/'.length);
+        const rest = reqUrl.pathname.slice(tokenPrefix.length);
         const slashIdx = rest.indexOf('/');
         if (slashIdx <= 0) {
           res.writeHead(400);
@@ -87,7 +93,6 @@ export class LocalPreviewServer {
         const mime = getMimeType(fullPath);
         const ext = path.extname(fullPath).toLowerCase();
 
-        // Inject non-intrusive wheel-zoom bridge when requested by the vault preview iframe
         if ((ext === '.html' || ext === '.htm') && reqUrl.searchParams.get('vault_preview') === '1') {
           const rawHtml = fs.readFileSync(fullPath, 'utf8');
           const bridged = Buffer.from(injectIframeWheelBridge(rawHtml), 'utf8');
@@ -103,7 +108,6 @@ export class LocalPreviewServer {
         }
 
         const range = req.headers.range;
-
         if (range) {
           const match = /bytes=(\d+)-(\d*)/.exec(range);
           if (match) {
@@ -137,50 +141,36 @@ export class LocalPreviewServer {
         res.end('Unavailable');
       }
     });
+  }
 
-    await new Promise<void>((resolve) => {
-      srv.once('error', () => {
-        const probe = http.get(`http://127.0.0.1:${PREVIEW_PORT}/health`, (r) => {
-          let body = '';
-          r.setEncoding('utf8');
-          r.on('data', (chunk) => {
-            body += chunk;
-          });
-          r.on('end', () => {
-            if (r.statusCode === 200) {
-              try {
-                const parsed = JSON.parse(body) as { ok?: boolean; vaultDir?: string };
-                const sameVault =
-                  !parsed.vaultDir ||
-                  path.resolve(parsed.vaultDir).toLowerCase() === path.resolve(this.vault.getVaultDir()).toLowerCase();
-                this.boundUrl = sameVault ? `http://127.0.0.1:${PREVIEW_PORT}` : '';
-              } catch {
-                this.boundUrl = '';
-              }
-            } else {
-              this.boundUrl = '';
-            }
-            resolve();
-          });
+  async start(): Promise<string> {
+    if (this.server) return this.boundUrl;
+
+    for (const port of PREVIEW_PORTS) {
+      const srv = this.createServerInstance();
+      const bound = await new Promise<boolean>((resolve) => {
+        srv.once('error', () => {
+          try {
+            srv.close();
+          } catch {
+            // ignore
+          }
+          resolve(false);
         });
-        probe.on('error', () => {
-          this.boundUrl = '';
-          resolve();
-        });
-        probe.setTimeout(1000, () => {
-          probe.destroy();
-          this.boundUrl = '';
-          resolve();
+        srv.listen(port, '127.0.0.1', () => {
+          resolve(true);
         });
       });
-      srv.listen(PREVIEW_PORT, '127.0.0.1', () => {
+
+      if (bound) {
         this.server = srv;
-        this.boundUrl = `http://127.0.0.1:${PREVIEW_PORT}`;
-        resolve();
-      });
-    });
+        this.boundUrl = `http://127.0.0.1:${port}/t/${this.sessionToken}`;
+        return this.boundUrl;
+      }
+    }
 
-    return this.boundUrl;
+    this.boundUrl = '';
+    return '';
   }
 
   getBaseUrl(): string {
@@ -211,6 +201,7 @@ export function buildFilePreviewUrl(baseUrl: string, assetId: string, relPath: s
 export function formatAssetReferenceMarkdown(
   assets: Array<{
     name: string;
+    slug?: string;
     category: string;
     collections: string[];
     usageTags: string[];
@@ -224,6 +215,7 @@ export function formatAssetReferenceMarkdown(
     primaryFile: string;
     preview3dFile: string;
     files: AssetFileInfo[];
+    filesTruncated?: boolean;
     sprite: SpriteConfig;
     spriteMap: Record<string, SpriteConfig>;
     spec: AssetSpec;
@@ -233,7 +225,7 @@ export function formatAssetReferenceMarkdown(
   return assets
     .map((a, idx) => {
       const lines = [
-        `### 素材参考 ${idx + 1}：${a.name}`,
+        `### 素材参考 ${idx + 1}：${a.name}${a.slug ? ` (\`${a.slug}\`)` : ''}`,
         `- 路径：\`${path.join(a.folderPath, a.primaryFile || '')}\`（目录：\`${a.folderPath}\`）`,
         `- 分类：${a.category}${a.sourceTool ? ` ｜ 来源工具：${a.sourceTool}` : ''}`,
       ];
@@ -268,12 +260,15 @@ export function formatAssetReferenceMarkdown(
       if (a.files.length > 0) {
         const fmt = (f: AssetFileInfo) =>
           f.width && f.height ? `${f.relPath} (${f.width}×${f.height})` : f.relPath;
-        const showcase = a.files.filter((f) => f.role === 'showcase');
+        const deliverables = a.files.filter((f) => f.role === 'deliverable');
         const engine = a.files.filter((f) => f.role === 'engine');
+        const previews = a.files.filter((f) => f.role === 'preview');
         const source = a.files.filter((f) => f.role === 'source');
-        if (showcase.length > 0) lines.push(`- 成品与预览文件：${showcase.map(fmt).join(', ')}`);
-        if (engine.length > 0) lines.push(`- 引擎组件/贴图：${engine.map(fmt).join(', ')}`);
-        if (source.length > 0) lines.push(`- 源码/配置：${source.map(fmt).join(', ')}`);
+        if (deliverables.length > 0) lines.push(`- 游戏成品 (导出)：${deliverables.map(fmt).join(', ')}`);
+        if (engine.length > 0) lines.push(`- 引擎组件/依赖 (导出)：${engine.map(fmt).join(', ')}`);
+        if (previews.length > 0) lines.push(`- 预览与展示 (跳过导出)：${previews.map(fmt).join(', ')}`);
+        if (source.length > 0) lines.push(`- 源工程/脚本 (跳过导出)：${source.map(fmt).join(', ')}`);
+        if (a.filesTruncated) lines.push(`- 提示：子文件超过 2000 个，列表已截断显示前 2000 项。`);
       }
       return lines.join('\n');
     })

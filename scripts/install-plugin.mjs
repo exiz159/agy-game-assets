@@ -23,9 +23,12 @@ function copyDir(src, dst) {
   }
 }
 
-if (!fs.existsSync(path.join(distDir, 'server.mjs')) || !fs.existsSync(path.join(distDir, 'app.html'))) {
-  console.error('Missing dist/server.mjs or dist/app.html. Run `pnpm run build` first.');
-  process.exit(1);
+const requiredFiles = ['server.mjs', 'app.html', 'card.html'];
+for (const file of requiredFiles) {
+  if (!fs.existsSync(path.join(distDir, file))) {
+    console.error(`Missing dist/${file}. Run \`pnpm run build\` first.`);
+    process.exit(1);
+  }
 }
 
 fs.mkdirSync(targetDir, { recursive: true });
@@ -33,8 +36,9 @@ copyDir(pluginSrcDir, targetDir);
 
 const targetDist = path.join(targetDir, 'dist');
 fs.mkdirSync(targetDist, { recursive: true });
-fs.copyFileSync(path.join(distDir, 'server.mjs'), path.join(targetDist, 'server.mjs'));
-fs.copyFileSync(path.join(distDir, 'app.html'), path.join(targetDist, 'app.html'));
+for (const file of requiredFiles) {
+  fs.copyFileSync(path.join(distDir, file), path.join(targetDist, file));
+}
 
 fs.mkdirSync(defaultVaultDir, { recursive: true });
 

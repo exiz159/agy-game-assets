@@ -1,11 +1,18 @@
-import React, { useEffect, useState } from 'react';
-import { Code2, ExternalLink, File as FileIcon, FolderOpen, Layers, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ExternalLink, FolderOpen, X } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
-import { getCategoryLabel } from '../../shared/taxonomy.js';
-import type { AssetItem, SpriteConfig } from '../../shared/types.js';
+import { getSemanticFileLabel } from '../../shared/semanticLabels.js';
+import { FILE_ROLE_SHORT_LABELS, getCategoryLabel, isPrimaryStageRole } from '../../shared/taxonomy.js';
+import type { AssetItem, SpriteConfig, VaultBootstrap } from '../../shared/types.js';
 import { formatBytes } from '../bridge.js';
 import { MediaAndVfxViewer } from './MediaAndVfxViewer.js';
 import { Model3DViewer } from './Model3DViewer.js';
+import {
+  partitionAssetFilesSemantically,
+  resolveViewForRelPath,
+  SemanticStageNav,
+  type SemanticViewId,
+} from './SemanticStageNav.js';
 import { SpriteViewer } from './SpriteViewer.js';
 
 interface Props {
@@ -14,6 +21,7 @@ interface Props {
   initialRelPath?: string;
   previewBaseUrl: string;
   onClose: () => void;
+  onUpdate: (id: string, patch: Record<string, unknown>) => Promise<void>;
   onSaveFileSprite: (assetId: string, relPath: string, sprite: SpriteConfig) => void;
   onGenerateBlendPreview: (assetId: string, blendRelPath: string) => Promise<void>;
   onOpenLocal: (
@@ -21,6 +29,7 @@ interface Props {
     assetId: string,
     relPath?: string,
   ) => void;
+  onBootstrapUpdated: (bootstrap: VaultBootstrap, selectAssetId?: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -30,21 +39,25 @@ export const LightboxModal: React.FC<Props> = ({
   initialRelPath,
   previewBaseUrl,
   onClose,
+  onUpdate,
   onSaveFileSprite,
   onGenerateBlendPreview,
   onOpenLocal,
+  onBootstrapUpdated,
   onToast,
 }) => {
-  const [activeRelPath, setActiveRelPath] = useState(
-    initialRelPath || asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '',
+  const partition = useMemo(() => partitionAssetFilesSemantically(asset), [asset]);
+
+  const initRel = initialRelPath || partition.workbenchDefaultFile?.relPath || asset.files[0]?.relPath || '';
+  const [activeRelPath, setActiveRelPath] = useState(initRel);
+  const [activeView, setActiveView] = useState<SemanticViewId>(() =>
+    resolveViewForRelPath(partition, initRel),
   );
-  const [showInternalFiles, setShowInternalFiles] = useState(false);
 
   useEffect(() => {
-    const nextRel = initialRelPath || asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '';
+    const nextRel = initialRelPath || partition.workbenchDefaultFile?.relPath || asset.files[0]?.relPath || '';
     setActiveRelPath(nextRel);
-    const f = asset.files.find((x) => x.relPath === nextRel);
-    setShowInternalFiles(Boolean(f && f.role !== 'showcase'));
+    setActiveView(resolveViewForRelPath(partition, nextRel));
   }, [asset.id, initialRelPath]);
 
   useEffect(() => {
@@ -56,10 +69,8 @@ export const LightboxModal: React.FC<Props> = ({
   }, [onClose]);
 
   const activeFile = asset.files.find((f) => f.relPath === activeRelPath) || asset.files[0];
-  const showcaseFiles = asset.files.filter((f) => f.role === 'showcase');
-  const internalFiles = asset.files.filter((f) => f.role !== 'showcase');
-  const visiblePrimaryTabs = showcaseFiles.length > 0 ? showcaseFiles : asset.files;
-  const extraImages = showcaseFiles
+  const primaryStageFiles = asset.files.filter((f) => isPrimaryStageRole(f.role));
+  const extraImages = primaryStageFiles
     .filter((f) => f.kind === 'image' && f.ext !== '.gif')
     .map((f) => f.relPath);
   const activeSpriteCfg =
@@ -67,6 +78,13 @@ export const LightboxModal: React.FC<Props> = ({
       ...asset.sprite,
       enabled: false,
     };
+
+  const workbenchModels =
+    activeView === 'workbench' ? partition.workbenchSiblings.filter((f) => f.kind === 'model3d') : [];
+  const workbenchDeliverableImgs =
+    activeView === 'workbench' ? partition.workbenchSiblings.filter((f) => f.kind === 'image') : [];
+  const workbenchAudios =
+    activeView === 'workbench' ? partition.workbenchSiblings.filter((f) => f.kind === 'audio') : [];
 
   return (
     <div className="lightbox-backdrop" onClick={onClose}>
@@ -79,8 +97,9 @@ export const LightboxModal: React.FC<Props> = ({
             <span className="mini-tag">{getCategoryLabel(asset.category)}</span>
             {activeFile && (
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                {activeFile.name}
-                {activeFile.width && activeFile.height ? ` (${activeFile.width}×${activeFile.height})` : ''} ·{' '}
+                {getSemanticFileLabel(activeFile, asset.slug, asset.fileLabels)} ({activeFile.name}) [
+                {FILE_ROLE_SHORT_LABELS[activeFile.role]}]
+                {activeFile.width && activeFile.height ? ` · ${activeFile.width}×${activeFile.height}` : ''} ·{' '}
                 {formatBytes(activeFile.size)}
               </span>
             )}
@@ -110,68 +129,50 @@ export const LightboxModal: React.FC<Props> = ({
         </div>
 
         <div className="lightbox-body">
-          {(visiblePrimaryTabs.length > 1 || internalFiles.length > 0) && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
-              <div className="pill-scroll">
-                {visiblePrimaryTabs.map((f) => (
-                  <button
-                    key={f.relPath}
-                    type="button"
-                    className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
-                    onClick={() => setActiveRelPath(f.relPath)}
-                  >
-                    <FileIcon size={11} />
-                    {f.name}
-                  </button>
-                ))}
-                {internalFiles.length > 0 && (
-                  <button
-                    type="button"
-                    className={`tag-chip tag-chip-muted ${showInternalFiles ? 'active' : ''}`}
-                    onClick={() => setShowInternalFiles((v) => !v)}
-                  >
-                    <Layers size={11} />
-                    组件/源码 ({internalFiles.length})
-                  </button>
-                )}
-              </div>
-              {showInternalFiles && internalFiles.length > 0 && (
-                <div className="pill-scroll internal-file-strip">
-                  {internalFiles.map((f) => (
-                    <button
-                      key={f.relPath}
-                      type="button"
-                      className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
-                      onClick={() => setActiveRelPath(f.relPath)}
-                    >
-                      {f.role === 'source' ? <Code2 size={11} /> : <Layers size={11} />}
-                      {f.name}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+          <SemanticStageNav
+            asset={asset}
+            partition={partition}
+            activeView={activeView}
+            activeRelPath={activeFile?.relPath || ''}
+            onSelectView={(view, rel) => {
+              setActiveView(view);
+              if (rel) setActiveRelPath(rel);
+            }}
+            onSelectRelPath={setActiveRelPath}
+          />
 
           <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {activeFile && activeFile.kind === 'model3d' ? (
               <Model3DViewer
                 app={app}
+                asset={asset}
                 assetId={asset.id}
                 relPath={activeFile.relPath}
                 ext={activeFile.ext}
+                siblingModels={workbenchModels}
+                onSelectModel={setActiveRelPath}
                 fullscreen
+                onBootstrapUpdated={onBootstrapUpdated}
+                onToast={onToast}
               />
             ) : activeFile && activeFile.kind === 'image' ? (
               <SpriteViewer
                 app={app}
+                asset={asset}
                 assetId={asset.id}
                 relPath={activeFile.relPath}
                 isPixelCategory={asset.category === 'pixel'}
                 sprite={activeSpriteCfg}
                 extraImageFiles={extraImages}
+                siblingDeliverables={workbenchDeliverableImgs}
+                onSelectRelPath={setActiveRelPath}
                 fullscreen
                 onSaveSprite={(rel, s) => onSaveFileSprite(asset.id, rel, s)}
+                onUpdateSpecAnchors={(anchors) =>
+                  void onUpdate(asset.id, { spec: { ...(asset.spec || {}), anchors } })
+                }
+                onBootstrapUpdated={onBootstrapUpdated}
+                onToast={onToast}
               />
             ) : activeFile ? (
               <MediaAndVfxViewer
@@ -179,6 +180,8 @@ export const LightboxModal: React.FC<Props> = ({
                 asset={asset}
                 activeFile={activeFile}
                 previewBaseUrl={previewBaseUrl}
+                siblingAudios={workbenchAudios}
+                onSelectRelPath={setActiveRelPath}
                 fullscreen
                 onGenerateBlendPreview={async (blendRel) => {
                   await onGenerateBlendPreview(asset.id, blendRel);

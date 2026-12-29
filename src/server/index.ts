@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +10,16 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import { getCategoryLabel } from '../shared/taxonomy.js';
-import type { AppPayload, AssetCategory, CustomTaxonomy } from '../shared/types.js';
-import { formatAssetReferenceMarkdown, LocalPreviewServer, PREVIEW_PORT } from './previewHttp.js';
+import type {
+  AppPayload,
+  AssetCategory,
+  AssetMetaDisk,
+  CustomTaxonomy,
+  FileRole,
+  FormatIssueCode,
+} from '../shared/types.js';
+import { copyUtf8ToWindowsClipboard } from './osBridge.js';
+import { formatAssetReferenceMarkdown, LocalPreviewServer, PREVIEW_PORTS } from './previewHttp.js';
 import { SettingsStore } from './store.js';
 import { AssetVault } from './vault.js';
 
@@ -21,12 +28,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VAULT_URI = 'ui://game-assets/app.html';
 const CARD_URI = 'ui://game-assets/card.html';
 
+// Keep CallToolResult well under Antigravity's 1 MiB trajectory cap
+const MAX_INLINE_BOOTSTRAP_BYTES = 750 * 1024;
+
 const APP_ONLY_META = {
   ui: { visibility: ['app'] as Array<'app' | 'model'> },
 };
 
 const CATEGORY_ENUM = z.enum(['pixel', 'image2d', 'live2d', 'model3d', 'vfx', 'audio', 'ui', 'other']);
-const FILE_ROLE_ENUM = z.enum(['showcase', 'engine', 'source']);
+const FILE_ROLE_ENUM = z.enum(['deliverable', 'engine', 'preview', 'source']);
+const DISK_FILE_ROLE_ENUM = z.enum(['deliverable', 'engine', 'preview', 'source', 'showcase']);
+const ISSUE_CODE_ENUM = z.enum([
+  'loose_single_file',
+  'flat_unorganized_layout',
+  'non_ascii_folder_name',
+  'quoted_or_stale_meta_keys',
+  'misconfigured_preview_sprite',
+  'unconfigured_pixel_strip',
+  'suboptimal_showcase_default',
+  'category_mismatch',
+]);
 
 const SPRITE_PATCH_SCHEMA = z.object({
   enabled: z.boolean().optional(),
@@ -58,11 +79,16 @@ function parseDataDirArg(): string | undefined {
   return process.env.GAME_ASSETS_DATA_DIR || undefined;
 }
 
-function readAppHtml(): string {
+function readUiHtml(filename: 'app.html' | 'card.html'): string {
+  const envOverride = filename === 'app.html' ? process.env.GAME_ASSETS_HTML : process.env.GAME_ASSETS_CARD_HTML;
   const candidates = [
-    process.env.GAME_ASSETS_HTML,
-    path.resolve(__dirname, 'app.html'),
-    path.resolve(__dirname, '..', 'dist', 'app.html'),
+    envOverride,
+    path.resolve(__dirname, filename),
+    path.resolve(__dirname, '..', 'dist', filename),
+    // Fallback to app.html if card.html hasn't been built separately
+    ...(filename === 'card.html'
+      ? [path.resolve(__dirname, 'app.html'), path.resolve(__dirname, '..', 'dist', 'app.html')]
+      : []),
   ].filter((p): p is string => Boolean(p));
 
   for (const p of candidates) {
@@ -72,11 +98,14 @@ function readAppHtml(): string {
       // try next
     }
   }
-  return `<!doctype html><html><body style="font-family:system-ui;padding:24px;"><h3>游戏素材库 UI 文件缺失</h3><p>未找到 dist/app.html。</p></body></html>`;
+  return `<!doctype html><html><body style="font-family:system-ui;padding:24px;"><h3>游戏素材库 UI 文件缺失</h3><p>未找到 dist/${filename}。</p></body></html>`;
 }
 
 function buildResourceCsp() {
-  const origins = [`http://127.0.0.1:${PREVIEW_PORT}`, `http://localhost:${PREVIEW_PORT}`];
+  const origins: string[] = [];
+  for (const port of PREVIEW_PORTS) {
+    origins.push(`http://127.0.0.1:${port}`, `http://localhost:${port}`);
+  }
   return {
     resourceDomains: origins,
     frameDomains: origins,
@@ -97,7 +126,7 @@ const previewHttp = new LocalPreviewServer(vault);
 
 const server = new McpServer({
   name: 'game-assets',
-  version: '1.2.1',
+  version: '2.0.0',
 });
 
 // --- UI Resources ---
@@ -108,7 +137,7 @@ registerAppResource(
   VAULT_URI,
   {
     description:
-      '本地游戏素材库主界面（支持合集/多维组合筛选、单文件级像素序列帧、文件角色分组、3D旋转预览、一键导出到游戏工程与设为AI参考）。',
+      '本地游戏素材库主界面（支持合集/多维组合筛选、四角色文件分栏、单文件级像素序列帧、3D旋转预览、源工程同步与一键导出到游戏工程）。',
     _meta: {
       ui: {
         prefersBorder: false,
@@ -121,7 +150,7 @@ registerAppResource(
       {
         uri: VAULT_URI,
         mimeType: RESOURCE_MIME_TYPE,
-        text: readAppHtml(),
+        text: readUiHtml('app.html'),
         _meta: {
           ui: {
             prefersBorder: false,
@@ -138,7 +167,7 @@ registerAppResource(
   '游戏素材库内嵌卡片',
   CARD_URI,
   {
-    description: '在聊天框中直观展示刚保存或检索到的游戏素材卡片。',
+    description: '在聊天框中直观展示刚保存或检索到的游戏素材轻量预览卡片。',
     _meta: {
       ui: {
         prefersBorder: false,
@@ -154,7 +183,7 @@ registerAppResource(
       {
         uri: CARD_URI,
         mimeType: RESOURCE_MIME_TYPE,
-        text: readAppHtml(),
+        text: readUiHtml('card.html'),
         _meta: {
           ui: {
             prefersBorder: false,
@@ -185,7 +214,7 @@ registerAppTool(
         .optional()
         .describe('可选：打开时定位到的素材大类。'),
       collection: z.string().optional().describe('可选：打开时定位到的合集/项目包名称。'),
-      asset_id: z.string().optional().describe('可选：打开时直接选中的素材 ID。'),
+      asset_id: z.string().optional().describe('可选：打开时直接选中的素材 ID 或 slug。'),
     },
     _meta: {
       ui: {
@@ -201,13 +230,20 @@ registerAppTool(
   },
   async (args) => {
     const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const resolvedSelected = args?.asset_id ? vault.getById(args.asset_id)?.id || args.asset_id : undefined;
+    const inlineSize = Buffer.byteLength(JSON.stringify(bootstrap), 'utf8');
     const payload: AppPayload = {
       viewMode: 'vault',
       initialQuery: args?.query,
       initialCategory: (args?.category as AssetCategory | 'all' | undefined) || 'all',
       initialCollection: args?.collection,
-      selectedAssetId: args?.asset_id,
-      bootstrap,
+      selectedAssetId: resolvedSelected,
+      previewBaseUrl: bootstrap.previewBaseUrl,
+      vaultDir: bootstrap.settings.vaultDir,
+      themeMode: bootstrap.settings.themeMode,
+      // Omit inline bootstrap if vault grows large (>750KB) so CallToolResult never hits the 1 MiB trajectory cap;
+      // VaultApp fetches app_get_bootstrap automatically upon connect.
+      ...(inlineSize <= MAX_INLINE_BOOTSTRAP_BYTES ? { bootstrap } : {}),
     };
     return makeResult(
       payload,
@@ -223,7 +259,7 @@ registerAppTool(
     title: '展示素材卡片',
     description: '在聊天框中展示一张简约预览卡片，用于确认刚保存进素材库或刚检索到的素材。',
     inputSchema: {
-      asset_ids: z.array(z.string()).min(1).max(6).describe('要展示的素材 ID 列表。'),
+      asset_ids: z.array(z.string()).min(1).max(6).describe('要展示的素材 ID 或 slug 列表。'),
       title: z.string().optional().describe('卡片标题。'),
       subtitle: z.string().optional().describe('卡片副标题说明。'),
     },
@@ -234,15 +270,18 @@ registerAppTool(
     },
   },
   async (args) => {
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
-    const map = new Map(bootstrap.assets.map((a) => [a.id, a]));
-    const matched = args.asset_ids.map((id) => map.get(id)).filter((a): a is NonNullable<typeof a> => Boolean(a));
+    const settings = store.getSettings();
+    const matched = args.asset_ids
+      .map((id) => vault.getById(id))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
     const payload: AppPayload = {
       viewMode: 'card',
       cardTitle: args.title || (matched.length === 1 ? matched[0].name : `素材库结果（${matched.length} 项）`),
-      cardSubtitle: args.subtitle || `本地目录：${bootstrap.settings.vaultDir}`,
+      cardSubtitle: args.subtitle || `本地目录：${settings.vaultDir}`,
       cardAssets: matched,
-      bootstrap,
+      previewBaseUrl: previewHttp.getBaseUrl(),
+      vaultDir: settings.vaultDir,
+      themeMode: settings.themeMode,
     };
     return makeResult(
       payload,
@@ -258,18 +297,18 @@ server.registerTool(
   {
     title: '搜索素材库',
     description:
-      '按关键词、合集、素材大类、内容用途、美术风格、适用游戏类型或来源工具搜索本地游戏素材库，返回简洁摘要与本地路径。',
+      '按多关键词（空格分词 AND 匹配）、合集、素材大类、内容用途、美术风格、适用游戏类型或来源工具（均支持子串模糊匹配）搜索本地游戏素材库。',
     inputSchema: {
-      query: z.string().optional().describe('关键词（匹配名称、合集、标签、制作说明、技术规格、文件名）。'),
+      query: z.string().optional().describe('关键词（支持空格分隔多词组合，匹配名称、slug、合集、标签、制作说明、技术规格、文件名）。'),
       category: z
         .enum(['all', 'pixel', 'image2d', 'live2d', 'model3d', 'vfx', 'audio', 'ui', 'other'])
         .optional()
         .describe('素材大类。'),
-      collection: z.string().optional().describe('所属合集/项目包名称。'),
-      usage_tag: z.string().optional().describe('内容用途标签，如 角色立绘、场景/背景、物品/道具。'),
-      style_tag: z.string().optional().describe('美术风格标签，如 像素风、HD-2D、二次元/日系、国风/水墨。'),
-      genre_tag: z.string().optional().describe('适用游戏类型标签，如 横版动作、RPG / Galgame。'),
-      source_tool: z.string().optional().describe('来源工具，如 ComfyUI、Blender、Aseprite。'),
+      collection: z.string().optional().describe('所属合集/项目包名称（支持子串匹配）。'),
+      usage_tag: z.string().optional().describe('内容用途标签（支持子串匹配，如 立绘、场景、武器）。'),
+      style_tag: z.string().optional().describe('美术风格标签（支持子串匹配，如 像素、HD-2D、二次元、科幻）。'),
+      genre_tag: z.string().optional().describe('适用游戏类型标签（支持子串匹配，如 横版、RPG、肉鸽）。'),
+      source_tool: z.string().optional().describe('来源工具（如 ComfyUI、Blender、Aseprite）。'),
       favorite_only: z.boolean().optional().describe('是否仅查看收藏。'),
     },
   },
@@ -286,6 +325,7 @@ server.registerTool(
     });
     const compact = results.map((a) => ({
       id: a.id,
+      slug: a.slug,
       name: a.name,
       category: a.category,
       categoryLabel: getCategoryLabel(a.category),
@@ -320,9 +360,9 @@ server.registerTool(
   {
     title: '读取素材详情与制作说明',
     description:
-      '获取某个素材的完整文件路径列表（按成品/引擎组件/源码分组含尺寸）、技术规格、单文件序列帧配置、制作说明、ComfyUI 提示词与色板，便于参考复刻同风格素材或直接接入项目。',
+      '获取某个素材的完整文件路径列表（按成品/引擎组件/预览/源码四角色分组含尺寸）、技术规格、单文件序列帧配置、制作说明、ComfyUI 提示词与色板。',
     inputSchema: {
-      asset_id: z.string().describe('素材 ID。'),
+      asset_id: z.string().describe('素材 ID 或 slug。'),
     },
   },
   async (args) => {
@@ -338,12 +378,16 @@ server.registerTool(
 server.registerTool(
   'save_asset',
   {
-    title: '保存素材到素材库',
+    title: '保存新素材到素材库',
     description:
-      '将本地文件或文件夹复制到用户的游戏素材库中，并写入合集、标签、技术规格、单文件序列帧配置与制作说明（ComfyUI PNG 会自动提取提示词）。所有字段均可选。',
+      '将本地文件或文件夹复制到用户的游戏素材库中新建条目，并写入英文 slug、合集、标签、技术规格、单文件序列帧配置、文件角色覆盖与制作说明（若需更新已有素材请改用 update_asset）。',
     inputSchema: {
       paths: z.array(z.string()).min(1).describe('要收入素材库的本地文件或文件夹绝对路径列表。'),
-      name: z.string().optional().describe('素材显示名称（默认取文件名或文件夹名）。'),
+      name: z.string().optional().describe('素材中文/可读显示名称（默认取文件名或文件夹名）。'),
+      slug: z
+        .string()
+        .optional()
+        .describe('可选：干净的英文 snake_case 标识符（如 silver_blue_pulse_rifle），用于落盘目录名与导出到游戏工程的子目录名。'),
       category: CATEGORY_ENUM.optional().describe('素材大类（可省略，会自动识别）。'),
       collections: z.array(z.string()).optional().describe('可选：所属合集/项目包名称列表，如 ["星界女武神"]。'),
       usage_tags: z.array(z.string()).optional().describe('内容用途标签，如 ["角色立绘"]、["场景/背景"]。'),
@@ -355,6 +399,18 @@ server.registerTool(
       spec: SPEC_SCHEMA.optional().describe('可选：结构化美术/引擎技术规格（baseSize/perspective/facing/outline/anchors/engineTarget）。'),
       source_project_path: z.string().optional().describe('可选：关联的源开发工程目录路径。'),
       sprite_map: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional().describe('可选：单文件级序列帧配置映射（文件名 -> {enabled, cols, rows, fps}）。'),
+      file_roles: z
+        .record(z.string(), FILE_ROLE_ENUM)
+        .optional()
+        .describe('可选：单文件角色覆盖（relPath -> deliverable | engine | preview | source），精确控制哪些文件导出到游戏工程。'),
+      file_labels: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe('可选：单文件中文语义名称映射（文件名或相对路径 -> 中文显示名，如 {"anim_reload_strip.png": "换弹质检帧条"}）。'),
+      auto_normalize: z
+        .boolean()
+        .optional()
+        .describe('可选：是否自动按 main/ engine/ gallery/ source/ 标准目录模板整理（默认 true，且自动保护 HTML/Live2D 相对路径引用）。'),
       sprite_cols: z.number().int().min(1).max(64).optional().describe('可选：兼容单张精灵表的列数。'),
       sprite_rows: z.number().int().min(1).max(64).optional().describe('可选：兼容单张精灵表的行数。'),
       sprite_fps: z.number().int().min(1).max(60).optional().describe('可选：兼容单张精灵表的播放帧率。'),
@@ -375,6 +431,8 @@ server.registerTool(
     const created = vault.importLocalPaths({
       paths: args.paths,
       name: args.name,
+      slug: args.slug,
+      autoNormalize: args.auto_normalize !== false,
       meta: {
         category: args.category,
         collections: args.collections,
@@ -387,6 +445,8 @@ server.registerTool(
         spec: args.spec,
         sourceProjectPath: args.source_project_path,
         spriteMap: args.sprite_map,
+        fileRoles: args.file_roles,
+        fileLabels: args.file_labels,
         sprite: spritePatch,
       },
     });
@@ -395,7 +455,105 @@ server.registerTool(
       previewHints.length > 0 ? `\n\n预览体检建议：\n${previewHints.map((h) => `- ${h}`).join('\n')}` : '';
     return makeResult(
       { asset: created, previewHints },
-      `已收入素材库：[${created.id}] ${created.name}（${getCategoryLabel(created.category)}），保存在 ${created.folderPath}。${hintSuffix}`,
+      `已收入素材库：[${created.id}] ${created.name}（slug: ${created.slug} · ${getCategoryLabel(created.category)}），保存在 ${created.folderPath}。${hintSuffix}`,
+    );
+  },
+);
+
+server.registerTool(
+  'update_asset',
+  {
+    title: '增量更新既有素材与同步源工程',
+    description:
+      '对素材库中已有的素材补全或修改名称、英文 slug、技术规格 spec、合集、标签、序列帧配置 sprite_map、文件角色 file_roles，或向既有素材追加新动作/贴图文件（add_paths）、从关联源工程同步最新修改（sync_from_source），避免产生重复 _2 条目。',
+    inputSchema: {
+      asset_id: z.string().describe('要更新的素材 ID 或 slug。'),
+      name: z.string().optional().describe('更新显示名称。'),
+      slug: z.string().optional().describe('更新导出用英文 snake_case slug。'),
+      category: CATEGORY_ENUM.optional().describe('更新素材大类。'),
+      collections: z.array(z.string()).optional().describe('替换为指定合集列表。'),
+      usage_tags: z.array(z.string()).optional().describe('更新内容用途标签列表。'),
+      style_tags: z.array(z.string()).optional().describe('更新美术风格标签列表。'),
+      genre_tags: z.array(z.string()).optional().describe('更新适用游戏类型标签列表。'),
+      source_tool: z.string().optional().describe('更新来源工具。'),
+      notes: z.string().optional().describe('覆盖完整制作说明。'),
+      append_notes: z.string().optional().describe('在原有制作说明末尾追加补充记录。'),
+      palette: z.array(z.string()).optional().describe('更新调色板 Hex 列表。'),
+      favorite: z.boolean().optional().describe('设置或取消收藏。'),
+      spec: SPEC_SCHEMA.optional().describe('增量合并更新技术规格字段。'),
+      source_project_path: z.string().optional().describe('更新关联源开发工程目录路径。'),
+      sprite_map: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional().describe('增量合并更新单文件级序列帧配置。'),
+      file_roles: z
+        .record(z.string(), FILE_ROLE_ENUM)
+        .optional()
+        .describe('增量覆盖单文件角色（deliverable | engine | preview | source）。'),
+      file_labels: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe('可选：增量更新单文件中文语义显示名映射。'),
+      add_paths: z
+        .array(z.string())
+        .optional()
+        .describe('可选：将新的本地文件或子文件夹追加/覆盖拷入该素材目录（如新增一条动画序列帧或修补后的 Shader）。'),
+      sync_from_source: z
+        .boolean()
+        .optional()
+        .describe('可选：设为 true 时自动从关联的 source_project_path 同步同名已更新文件。'),
+      normalize_layout: z
+        .boolean()
+        .optional()
+        .describe('可选：设为 true 时将旧素材目录一键整理为 main/ engine/ gallery/ source/ 标准分层结构并自动更新元数据引用。'),
+      rename_folder_to_slug: z
+        .boolean()
+        .optional()
+        .describe('可选：设为 true 时将中文/旧版物理文件夹名重命名为干净英文 slug。'),
+      auto_repair: z
+        .boolean()
+        .optional()
+        .describe('可选：设为 true 时自动检测并修复素材格式异常（如误开序列帧的 3D 质检图、未切片的宽幅序列帧、同台总览默认指向等）。'),
+    },
+  },
+  async (args) => {
+    const patch: Partial<AssetMetaDisk> = {};
+    if (args.name !== undefined) patch.name = args.name;
+    if (args.slug !== undefined) patch.slug = args.slug;
+    if (args.category !== undefined) patch.category = args.category;
+    if (args.collections !== undefined) patch.collections = args.collections;
+    if (args.usage_tags !== undefined) patch.usageTags = args.usage_tags;
+    if (args.style_tags !== undefined) patch.styleTags = args.style_tags;
+    if (args.genre_tags !== undefined) patch.genreTags = args.genre_tags;
+    if (args.source_tool !== undefined) patch.sourceTool = args.source_tool;
+    if (args.notes !== undefined) patch.notes = args.notes;
+    if (args.palette !== undefined) patch.palette = args.palette;
+    if (args.favorite !== undefined) patch.favorite = args.favorite;
+    if (args.spec !== undefined) patch.spec = args.spec;
+    if (args.source_project_path !== undefined) patch.sourceProjectPath = args.source_project_path;
+    if (args.sprite_map !== undefined) patch.spriteMap = args.sprite_map;
+    if (args.file_roles !== undefined) patch.fileRoles = args.file_roles;
+    if (args.file_labels !== undefined) patch.fileLabels = args.file_labels;
+
+    const res = vault.modifyExistingAsset({
+      id: args.asset_id,
+      addPaths: args.add_paths,
+      syncFromSource: args.sync_from_source,
+      normalizeLayout: args.normalize_layout,
+      renameFolderToSlug: args.rename_folder_to_slug,
+      autoRepair: args.auto_repair,
+      patch,
+      appendNotes: args.append_notes,
+    });
+    const previewHints = vault.diagnosePreviewHealth(res.asset);
+    const extras: string[] = [];
+    if (res.addedFiles.length > 0) extras.push(`追加文件 ${res.addedFiles.length} 项 (${res.addedFiles.join(', ')})`);
+    if (res.syncedFiles.length > 0) extras.push(`从源工程同步 ${res.syncedFiles.length} 项 (${res.syncedFiles.join(', ')})`);
+    if (res.movedFiles.length > 0) extras.push(`标准化归整 ${res.movedFiles.length} 个文件`);
+    if (res.repairedCodes.length > 0) extras.push(`修复项: ${res.repairedCodes.join(', ')}`);
+    const hintSuffix =
+      previewHints.length > 0 ? `\n\n预览体检建议：\n${previewHints.map((h) => `- ${h}`).join('\n')}` : '';
+
+    return makeResult(
+      { ...res, previewHints },
+      `已更新素材：[${res.asset.id}] ${res.asset.name}（slug: ${res.asset.slug}）${extras.length ? ' · ' + extras.join('；') : ''}。${hintSuffix}`,
     );
   },
 );
@@ -464,12 +622,16 @@ server.registerTool(
   {
     title: '一键导出素材到游戏工程',
     description:
-      '将素材库中的指定素材导出到目标游戏工程目录（自动过滤预览 HTML 与源码文件，仅拷贝引擎可用成品与贴图/Shader；若目标为 Godot 工程会自动落入 assets/<slug>/）。',
+      '将素材库中的指定素材导出到目标游戏工程目录（基于四角色自动跳过预览 HTML、渲染海报、.blend 源文件与构建脚本，仅拷贝 deliverable 成品与 engine 组件；Godot 工程自动按干净英文 slug 落入 assets/<slug>/，并可选自动生成 SpriteFrames .tres 动画资源）。',
     inputSchema: {
-      asset_id: z.string().describe('要导出的素材 ID。'),
+      asset_id: z.string().describe('要导出的素材 ID 或 slug。'),
       target_dir: z.string().describe('目标游戏工程目录路径（例如 D:\\Projects\\my-godot-game）。'),
-      include_preview: z.boolean().optional().describe('是否一并复制预览 HTML/封面图（默认 false）。'),
-      subfolder_name: z.string().optional().describe('可选：自定义导出子目录名。'),
+      include_preview: z.boolean().optional().describe('是否一并复制预览 HTML/渲染封面图（默认 false）。'),
+      subfolder_name: z.string().optional().describe('可选：自定义导出子目录名（默认取素材的英文 slug）。'),
+      generate_godot_tres: z
+        .boolean()
+        .optional()
+        .describe('可选：当目标为 Godot 4 工程且素材配有序列帧 spriteMap 时，是否自动生成可直接挂载 AnimatedSprite2D 的 <slug>_frames.tres 资源（默认 false）。'),
     },
   },
   async (args) => {
@@ -478,10 +640,13 @@ server.registerTool(
       targetDir: args.target_dir,
       includePreview: Boolean(args.include_preview),
       subfolderName: args.subfolder_name,
+      generateGodotTres: Boolean(args.generate_godot_tres),
     });
+    const genMsg = res.generatedFiles.length > 0 ? `，并自动生成 ${res.generatedFiles.join(', ')}` : '';
+    const warnMsg = res.warnings.length > 0 ? `\n注意：\n${res.warnings.map((w) => `- ${w}`).join('\n')}` : '';
     return makeResult(
       res,
-      `已导出 ${res.copiedFiles.length} 个引擎文件到 ${res.exportedDir}${res.isGodotProject ? '（已识别为 Godot 工程）' : ''}。`,
+      `已导出 ${res.copiedFiles.length} 个引擎文件到 ${res.exportedDir}${res.isGodotProject ? '（已识别为 Godot 工程）' : ''}${genMsg}。${warnMsg}`,
     );
   },
 );
@@ -493,7 +658,7 @@ server.registerTool(
     description: '重新扫描本地游戏素材库文件夹，发现用户手动放入的新文件或文件夹。',
   },
   async () => {
-    const assets = vault.scan();
+    const assets = vault.scan(true);
     return makeResult(
       { vaultDir: vault.getVaultDir(), count: assets.length },
       `扫描完成：${vault.getVaultDir()} 当前共有 ${assets.length} 项素材。`,
@@ -520,11 +685,12 @@ server.registerTool(
   'app_scan_vault',
   {
     title: 'Rescan Vault Folder',
-    description: 'App-only: rescan vault directory on disk.',
+    description: 'App-only: force rescan vault directory on disk.',
     _meta: APP_ONLY_META,
   },
   async () => {
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    vault.scan(true);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult(bootstrap, 'ok');
   },
 );
@@ -533,10 +699,11 @@ server.registerTool(
   'app_update_asset',
   {
     title: 'Update Asset Metadata',
-    description: 'App-only: update name, collections, tags, spec, notes, favorite, palette, or sprite settings.',
+    description: 'App-only: update name, slug, collections, tags, spec, notes, favorite, palette, fileRoles, or sprite settings.',
     inputSchema: {
       id: z.string(),
       name: z.string().optional(),
+      slug: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
       collections: z.array(z.string()).optional(),
       usageTags: z.array(z.string()).optional(),
@@ -551,7 +718,8 @@ server.registerTool(
       preview3dFile: z.string().optional(),
       sprite: SPRITE_PATCH_SCHEMA.optional(),
       spriteMap: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional(),
-      fileRoles: z.record(z.string(), FILE_ROLE_ENUM).optional(),
+      fileRoles: z.record(z.string(), DISK_FILE_ROLE_ENUM).optional(),
+      fileLabels: z.record(z.string(), z.string()).optional(),
       spec: SPEC_SCHEMA.optional(),
       sourceProjectPath: z.string().optional(),
     },
@@ -559,8 +727,113 @@ server.registerTool(
   },
   async (args) => {
     const { id, ...patch } = args;
-    const asset = vault.updateAsset(id, patch as Partial<import('../shared/types.js').AssetMetaDisk>);
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const asset = vault.updateAsset(id, patch as Partial<AssetMetaDisk>);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_diagnose_asset',
+  {
+    title: 'Diagnose Asset Package Layout & Format Health',
+    description: 'App-only: inspect an asset for unorganized flat layout, legacy folder names, or sprite/preview format issues.',
+    inputSchema: {
+      id: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const report = vault.diagnoseAsset(args.id);
+    return makeResult({ report }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_repair_asset',
+  {
+    title: 'Normalize Package Layout & Repair Asset Format Issues',
+    description: 'App-only: standardize directory layout into main/engine/gallery/source and/or fix detected format issues.',
+    inputSchema: {
+      id: z.string(),
+      normalizeLayout: z.boolean().optional(),
+      renameFolderToSlug: z.boolean().optional(),
+      issueCodes: z.array(ISSUE_CODE_ENUM).optional(),
+      customSpriteOverrides: z
+        .record(
+          z.string(),
+          z.object({
+            cols: z.number(),
+            rows: z.number(),
+            fps: z.number(),
+          }),
+        )
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = vault.repairAndNormalizeAsset({
+      id: args.id,
+      normalizeLayout: args.normalizeLayout,
+      renameFolderToSlug: args.renameFolderToSlug,
+      issueCodes: args.issueCodes as FormatIssueCode[] | undefined,
+      customSpriteOverrides: args.customSpriteOverrides,
+    });
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ ...res, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_write_asset_files',
+  {
+    title: 'Write Or Overwrite Modified Files In Existing Asset',
+    description: 'App-only: save recolored spritesheets, tuned .glb, or captured cover.png directly into an existing asset.',
+    inputSchema: {
+      id: z.string(),
+      files: z.array(
+        z.object({
+          relPath: z.string(),
+          base64: z.string(),
+        }),
+      ),
+      setPreviewFile: z.string().optional(),
+      palette: z.array(z.string()).optional(),
+      notesAppend: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const asset = vault.writeAssetFiles(args);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_save_variant_asset',
+  {
+    title: 'Save Recolored Or Tuned Asset As New Variant',
+    description: 'App-only: clone source asset metadata/spec/animations and write recolored PNGs or tuned GLB into a new variant asset.',
+    inputSchema: {
+      sourceAssetId: z.string(),
+      name: z.string(),
+      slug: z.string().optional(),
+      files: z.array(
+        z.object({
+          relPath: z.string(),
+          base64: z.string(),
+        }),
+      ),
+      palette: z.array(z.string()).optional(),
+      notesAppend: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const asset = vault.saveVariantAsset(args);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ asset, bootstrap }, 'ok');
   },
 );
@@ -579,8 +852,44 @@ server.registerTool(
   },
   async (args) => {
     const asset = vault.updateFileSprite(args.id, args.relPath, args.sprite);
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_update_file_role',
+  {
+    title: 'Update Single File Export Role',
+    description: 'App-only: override file role (deliverable | engine | preview | source) for clean export filtering.',
+    inputSchema: {
+      id: z.string(),
+      relPath: z.string(),
+      role: FILE_ROLE_ENUM,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const asset = vault.updateFileRole(args.id, args.relPath, args.role as FileRole);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_sync_from_source',
+  {
+    title: 'Sync Updated Files From Source Project',
+    description: 'App-only: refresh matching modified files inside an asset folder from its linked sourceProjectPath.',
+    inputSchema: {
+      id: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = vault.syncAssetFromSource(args.id);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ ...res, bootstrap }, 'ok');
   },
 );
 
@@ -606,7 +915,7 @@ server.registerTool(
     } else {
       detail = vault.deleteCollection(args.name);
     }
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ ...detail, bootstrap }, 'ok');
   },
 );
@@ -640,7 +949,7 @@ server.registerTool(
       addUsageTag: args.addUsageTag,
       addStyleTag: args.addStyleTag,
     });
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ updatedCount, bootstrap }, 'ok');
   },
 );
@@ -654,6 +963,7 @@ server.registerTool(
       assetId: z.string(),
       targetDir: z.string().optional(),
       includePreview: z.boolean().optional(),
+      generateGodotTres: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -670,6 +980,7 @@ server.registerTool(
       assetId: args.assetId,
       targetDir,
       includePreview: Boolean(args.includePreview),
+      generateGodotTres: Boolean(args.generateGodotTres),
     });
     return makeResult({ cancelled: false, ...res }, 'exported');
   },
@@ -687,7 +998,7 @@ server.registerTool(
   },
   async (args) => {
     const res = vault.deleteAsset(args.id);
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ ...res, bootstrap }, 'ok');
   },
 );
@@ -699,6 +1010,7 @@ server.registerTool(
     description: 'App-only: save dragged or picked browser files into a new asset folder.',
     inputSchema: {
       name: z.string().optional(),
+      slug: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
       collections: z.array(z.string()).optional(),
       sourceTool: z.string().optional(),
@@ -715,6 +1027,7 @@ server.registerTool(
   async (args) => {
     const asset = vault.uploadFiles({
       name: args.name,
+      slug: args.slug,
       files: args.files,
       meta: {
         category: args.category,
@@ -723,7 +1036,7 @@ server.registerTool(
         notes: args.notes,
       },
     });
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ asset, bootstrap }, 'ok');
   },
 );
@@ -736,6 +1049,7 @@ server.registerTool(
     inputSchema: {
       paths: z.array(z.string()).min(1),
       name: z.string().optional(),
+      slug: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
       collections: z.array(z.string()).optional(),
       sourceTool: z.string().optional(),
@@ -747,6 +1061,7 @@ server.registerTool(
     const asset = vault.importLocalPaths({
       paths: args.paths,
       name: args.name,
+      slug: args.slug,
       meta: {
         category: args.category,
         collections: args.collections,
@@ -754,7 +1069,7 @@ server.registerTool(
         notes: args.notes,
       },
     });
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ asset, bootstrap }, 'ok');
   },
 );
@@ -769,6 +1084,7 @@ server.registerTool(
       autoImport: z.boolean().optional(),
       title: z.string().optional(),
       name: z.string().optional(),
+      slug: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
       collections: z.array(z.string()).optional(),
       sourceTool: z.string().optional(),
@@ -785,6 +1101,7 @@ server.registerTool(
       const asset = vault.importLocalPaths({
         paths: picked,
         name: args.name,
+        slug: args.slug,
         meta: {
           category: args.category,
           collections: args.collections,
@@ -792,7 +1109,7 @@ server.registerTool(
           notes: args.notes,
         },
       });
-      const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+      const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
       return makeResult({ cancelled: false, paths: picked, asset, bootstrap }, 'imported');
     }
     return makeResult({ cancelled: false, paths: picked }, 'picked');
@@ -830,7 +1147,7 @@ server.registerTool(
   },
   async (args) => {
     const res = await vault.generateBlendPreview(args.assetId, args.blendRelPath);
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ ...res, bootstrap }, 'ok');
   },
 );
@@ -889,7 +1206,7 @@ server.registerTool(
     const grp = args.group as keyof CustomTaxonomy;
     if (args.action === 'add') store.addCustomTag(grp, args.tag);
     else store.removeCustomTag(grp, args.tag);
-    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl());
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ bootstrap }, 'ok');
   },
 );
@@ -905,22 +1222,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async (args) => {
-    const b64 = Buffer.from(args.text, 'utf8').toString('base64');
-    const ps = `$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $txt`;
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', ps], {
-        windowsHide: true,
-      });
-      let err = '';
-      child.stderr.on('data', (d) => {
-        err += String(d);
-      });
-      child.on('error', reject);
-      child.on('close', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(err.trim() || `Set-Clipboard exited with code ${code}`));
-      });
-    });
+    await copyUtf8ToWindowsClipboard(args.text);
     return makeResult({ ok: true }, 'copied');
   },
 );

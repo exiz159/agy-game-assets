@@ -1,37 +1,49 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
-  ChevronDown,
-  ChevronUp,
-  Code2,
   Copy,
-  ExternalLink,
-  File as FileIcon,
   FolderKanban,
   FolderOpen,
   FolderOutput,
-  Layers,
   Maximize2,
   Plus,
-  SlidersHorizontal,
   Sparkles,
   Star,
-  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import {
   CATEGORIES,
-  DEFAULT_FACINGS,
-  DEFAULT_PERSPECTIVES,
-  USAGE_GROUPS,
+  isEngineExportRole,
+  isPrimaryStageRole,
 } from '../../shared/taxonomy.js';
-import type { AssetCategory, AssetItem, AssetSpec, SpriteConfig } from '../../shared/types.js';
-import { buildAssetReferenceBlock, copyTextReliably, formatBytes, type HostCaps } from '../bridge.js';
+import type {
+  AssetCategory,
+  AssetHealthReport,
+  AssetItem,
+  FileRole,
+  SpriteConfig,
+  VaultBootstrap,
+} from '../../shared/types.js';
+import {
+  buildAssetReferenceBlock,
+  callAppTool,
+  copyTextReliably,
+  formatBytes,
+  type HostCaps,
+} from '../bridge.js';
+import { FormatRepairPanel } from './FormatRepairPanel.js';
+import { InspectorMetaEditors } from './InspectorMetaEditors.js';
 import { MediaAndVfxViewer } from './MediaAndVfxViewer.js';
 import { Model3DViewer } from './Model3DViewer.js';
+import {
+  partitionAssetFilesSemantically,
+  resolveViewForRelPath,
+  SemanticStageNav,
+  type SemanticViewId,
+} from './SemanticStageNav.js';
 import { SpriteViewer } from './SpriteViewer.js';
 
 interface Props {
@@ -50,7 +62,9 @@ interface Props {
   onExpandLightbox: (relPath?: string) => void;
   onUpdate: (id: string, patch: Record<string, unknown>) => Promise<void>;
   onSaveFileSprite: (id: string, relPath: string, sprite: SpriteConfig) => Promise<void>;
-  onExportToProject: (assetId: string) => Promise<void>;
+  onSaveFileRole: (id: string, relPath: string, role: FileRole) => Promise<void>;
+  onSyncFromSource: (assetId: string) => Promise<void>;
+  onExportToProject: (assetId: string, generateGodotTres?: boolean) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onGenerateBlendPreview: (assetId: string, blendRelPath: string) => Promise<void>;
   onOpenLocal: (
@@ -64,6 +78,7 @@ interface Props {
     group: 'collections' | 'usageTags' | 'styleTags' | 'genreTags' | 'sourceTools',
     tag: string,
   ) => Promise<void>;
+  onBootstrapUpdated: (bootstrap: VaultBootstrap, selectAssetId?: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -83,6 +98,8 @@ export const InspectorPanel: React.FC<Props> = ({
   onExpandLightbox,
   onUpdate,
   onSaveFileSprite,
+  onSaveFileRole,
+  onSyncFromSource,
   onExportToProject,
   onDelete,
   onGenerateBlendPreview,
@@ -90,60 +107,68 @@ export const InspectorPanel: React.FC<Props> = ({
   onToggleRef,
   onAttachSingleRef,
   onAddCustomTag,
+  onBootstrapUpdated,
   onToast,
 }) => {
+  const partition = useMemo(() => partitionAssetFilesSemantically(asset), [asset]);
+
   const [nameDraft, setNameDraft] = useState(asset.name);
   const [notesDraft, setNotesDraft] = useState(asset.notes);
   const [sourceDraft, setSourceDraft] = useState(asset.sourceTool);
-  const [specDraft, setSpecDraft] = useState<AssetSpec>(asset.spec || {});
-  const [sourceProjDraft, setSourceProjDraft] = useState(asset.sourceProjectPath || '');
+  const [activeView, setActiveView] = useState<SemanticViewId>('workbench');
   const [activeRelPath, setActiveRelPath] = useState(
-    asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '',
+    partition.workbenchDefaultFile?.relPath || asset.files[0]?.relPath || '',
   );
-  const [showInternalFiles, setShowInternalFiles] = useState(false);
-  const [editingTags, setEditingTags] = useState(false);
-  const [editingSpec, setEditingSpec] = useState(false);
+  const [healthReport, setHealthReport] = useState<AssetHealthReport | null>(null);
+  const [repairOpen, setRepairOpen] = useState(false);
+
   const [addingCollection, setAddingCollection] = useState(false);
   const [newCollectionVal, setNewCollectionVal] = useState('');
   const [exporting, setExporting] = useState(false);
-  const [customInput, setCustomInput] = useState<{
-    group: 'usageTags' | 'styleTags' | 'genreTags' | null;
-    value: string;
-  }>({
-    group: null,
-    value: '',
-  });
+  const [withGodotTres, setWithGodotTres] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const loadHealthReport = useCallback(async () => {
+    try {
+      const res = await callAppTool<{ report: AssetHealthReport }>(app, 'app_diagnose_asset', {
+        id: asset.id,
+      });
+      if (res.report) setHealthReport(res.report);
+    } catch {
+      // ignore
+    }
+  }, [app, asset.id]);
 
   useEffect(() => {
     setNameDraft(asset.name);
     setNotesDraft(asset.notes);
     setSourceDraft(asset.sourceTool);
-    setSpecDraft(asset.spec || {});
-    setSourceProjDraft(asset.sourceProjectPath || '');
-    const initRel = asset.preview3dFile || asset.primaryFile || asset.files[0]?.relPath || '';
-    setActiveRelPath(initRel);
-    const f = asset.files.find((x) => x.relPath === initRel);
-    setShowInternalFiles(Boolean(f && f.role !== 'showcase'));
+    const defaultRel = partition.workbenchDefaultFile?.relPath || asset.files[0]?.relPath || '';
+    setActiveView('workbench');
+    setActiveRelPath(defaultRel);
+    setRepairOpen(false);
     setConfirmDelete(false);
-    setEditingTags(false);
-    setEditingSpec(false);
     setAddingCollection(false);
     setNewCollectionVal('');
   }, [asset.id]);
 
-  // Keep preview focused on newly baked 3D preview without resetting open editors
+  // Keep activeRelPath valid if files moved during directory normalization
   useEffect(() => {
-    if (asset.preview3dFile) {
-      setActiveRelPath(asset.preview3dFile);
+    if (!asset.files.some((f) => f.relPath === activeRelPath)) {
+      const fallback = partition.workbenchDefaultFile?.relPath || asset.files[0]?.relPath || '';
+      setActiveRelPath(fallback);
+      setActiveView(resolveViewForRelPath(partition, fallback));
     }
-  }, [asset.preview3dFile]);
+  }, [asset.files, activeRelPath, partition]);
+
+  useEffect(() => {
+    void loadHealthReport();
+  }, [loadHealthReport, asset.updatedAt, asset.files.length]);
 
   const activeFile = asset.files.find((f) => f.relPath === activeRelPath) || asset.files[0];
-  const showcaseFiles = asset.files.filter((f) => f.role === 'showcase');
-  const internalFiles = asset.files.filter((f) => f.role !== 'showcase');
-  const visiblePrimaryTabs = showcaseFiles.length > 0 ? showcaseFiles : asset.files;
-  const extraImages = showcaseFiles
+  const primaryStageFiles = asset.files.filter((f) => isPrimaryStageRole(f.role));
+  const exportableCount = asset.files.filter((f) => isEngineExportRole(f.role)).length;
+  const extraImages = primaryStageFiles
     .filter((f) => f.kind === 'image' && f.ext !== '.gif')
     .map((f) => f.relPath);
   const activeSpriteCfg =
@@ -151,11 +176,24 @@ export const InspectorPanel: React.FC<Props> = ({
       ...asset.sprite,
       enabled: false,
     };
+  const hasConfiguredSpriteSheets = Object.values(asset.spriteMap || {}).some(
+    (cfg) => cfg.enabled && (cfg.cols > 1 || cfg.rows > 1),
+  );
 
-  const toggleTag = (field: 'usageTags' | 'styleTags' | 'genreTags' | 'collections', tag: string) => {
-    const current = asset[field] || [];
-    const next = current.includes(tag) ? current.filter((t) => t !== tag) : [...current, tag];
-    void onUpdate(asset.id, { [field]: next });
+  const handleSelectSemanticView = (view: SemanticViewId, targetRel?: string) => {
+    setActiveView(view);
+    if (targetRel) setActiveRelPath(targetRel);
+  };
+
+  const handleJumpToFile = (relPath: string) => {
+    setActiveRelPath(relPath);
+    setActiveView(resolveViewForRelPath(partition, relPath));
+  };
+
+  const toggleCollection = (col: string) => {
+    const current = asset.collections || [];
+    const next = current.includes(col) ? current.filter((t) => t !== col) : [...current, col];
+    void onUpdate(asset.id, { collections: next });
   };
 
   const commitNewCollection = async () => {
@@ -170,55 +208,6 @@ export const InspectorPanel: React.FC<Props> = ({
     }
     setNewCollectionVal('');
     setAddingCollection(false);
-  };
-
-  const commitCustomTag = async (group: 'usageTags' | 'styleTags' | 'genreTags') => {
-    const clean = customInput.value.trim();
-    if (!clean) {
-      setCustomInput({ group: null, value: '' });
-      return;
-    }
-    await onAddCustomTag(group, clean);
-    if (!asset[group].includes(clean)) {
-      await onUpdate(asset.id, { [group]: [...asset[group], clean] });
-    }
-    setCustomInput({ group: null, value: '' });
-  };
-
-  const saveSpecFields = (showFeedback: boolean) => {
-    const cleanProj = sourceProjDraft.trim();
-    const curSpec = asset.spec || {};
-    const changed =
-      cleanProj !== (asset.sourceProjectPath || '') ||
-      (specDraft.baseSize || '') !== (curSpec.baseSize || '') ||
-      (specDraft.perspective || '') !== (curSpec.perspective || '') ||
-      (specDraft.facing || '') !== (curSpec.facing || '') ||
-      (specDraft.outline || '') !== (curSpec.outline || '') ||
-      (specDraft.anchors || '') !== (curSpec.anchors || '') ||
-      (specDraft.engineTarget || '') !== (curSpec.engineTarget || '');
-    if (changed) {
-      void onUpdate(asset.id, {
-        spec: specDraft,
-        sourceProjectPath: cleanProj,
-      });
-    }
-    if (showFeedback) {
-      onToast('已保存技术规格与源工程关联');
-    }
-  };
-
-  const handleSaveSpec = () => saveSpecFields(true);
-  const handleBlurSpec = () => saveSpecFields(false);
-
-  const handleAddColor = (hex: string) => {
-    const upper = hex.toUpperCase();
-    if (!asset.palette.includes(upper)) {
-      void onUpdate(asset.id, { palette: [...asset.palette, upper] });
-    }
-  };
-
-  const handleRemoveColor = (hex: string) => {
-    void onUpdate(asset.id, { palette: asset.palette.filter((c) => c !== hex) });
   };
 
   const handleCopyPath = async () => {
@@ -238,158 +227,18 @@ export const InspectorPanel: React.FC<Props> = ({
   const handleExportClick = async () => {
     setExporting(true);
     try {
-      await onExportToProject(asset.id);
+      await onExportToProject(asset.id, hasConfiguredSpriteSheets && withGodotTres);
     } finally {
       setExporting(false);
     }
   };
 
-  const renderUsagePicker = () => {
-    const knownGrouped = new Set(USAGE_GROUPS.flatMap((g) => g.tags));
-    const ungrouped = allUsageTags.filter((t) => !knownGrouped.has(t));
-    return (
-      <div className="field-block">
-        <div className="field-label">
-          <span>内容用途（按游戏实体分组）</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-            onClick={() =>
-              setCustomInput((prev) =>
-                prev.group === 'usageTags' ? { group: null, value: '' } : { group: 'usageTags', value: '' },
-              )
-            }
-          >
-            <Plus size={11} /> 自定义
-          </button>
-        </div>
-        {customInput.group === 'usageTags' && (
-          <div style={{ display: 'flex', gap: 6 }}>
-            <input
-              className="glass-input"
-              style={{ height: 28, padding: '0 9px', fontSize: 12 }}
-              placeholder="输入新的用途标签后回车..."
-              autoFocus
-              value={customInput.value}
-              onChange={(e) => setCustomInput({ group: 'usageTags', value: e.target.value })}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void commitCustomTag('usageTags');
-                if (e.key === 'Escape') setCustomInput({ group: null, value: '' });
-              }}
-            />
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => void commitCustomTag('usageTags')}>
-              添加
-            </button>
-          </div>
-        )}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {USAGE_GROUPS.map((grp) => (
-            <div key={grp.id} className="usage-group-row">
-              <span className="usage-group-label">{grp.label}</span>
-              <div className="chip-cloud" style={{ padding: 0 }}>
-                {grp.tags.map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={`tag-chip ${asset.usageTags.includes(tag) ? 'active' : ''}`}
-                    onClick={() => toggleTag('usageTags', tag)}
-                  >
-                    {tag}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
-          {ungrouped.length > 0 && (
-            <div className="usage-group-row">
-              <span className="usage-group-label">自定义</span>
-              <div className="chip-cloud" style={{ padding: 0 }}>
-                {ungrouped.map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={`tag-chip ${asset.usageTags.includes(tag) ? 'active' : ''}`}
-                    onClick={() => toggleTag('usageTags', tag)}
-                  >
-                    {tag}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  const renderTagPicker = (title: string, field: 'styleTags' | 'genreTags', options: string[]) => (
-    <div className="field-block">
-      <div className="field-label">
-        <span>{title}</span>
-        <button
-          type="button"
-          className="btn btn-sm"
-          style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-          onClick={() =>
-            setCustomInput((prev) =>
-              prev.group === field ? { group: null, value: '' } : { group: field, value: '' },
-            )
-          }
-        >
-          <Plus size={11} /> 自定义
-        </button>
-      </div>
-      {customInput.group === field && (
-        <div style={{ display: 'flex', gap: 6 }}>
-          <input
-            className="glass-input"
-            style={{ height: 28, padding: '0 9px', fontSize: 12 }}
-            placeholder={`输入新的${title}标签后回车...`}
-            autoFocus
-            value={customInput.value}
-            onChange={(e) => setCustomInput({ group: field, value: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void commitCustomTag(field);
-              if (e.key === 'Escape') setCustomInput({ group: null, value: '' });
-            }}
-          />
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => void commitCustomTag(field)}>
-            添加
-          </button>
-        </div>
-      )}
-      <div className="chip-cloud" style={{ padding: 0 }}>
-        {options.map((tag) => {
-          const on = asset[field].includes(tag);
-          return (
-            <button
-              key={tag}
-              type="button"
-              className={`tag-chip ${on ? 'active' : ''}`}
-              onClick={() => toggleTag(field, tag)}
-            >
-              {tag}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-
-  const selectedAllTags = [
-    ...asset.usageTags.map((t) => ({ field: 'usageTags' as const, tag: t })),
-    ...asset.styleTags.map((t) => ({ field: 'styleTags' as const, tag: t })),
-    ...asset.genreTags.map((t) => ({ field: 'genreTags' as const, tag: t })),
-  ];
-
-  const specBadges = [
-    asset.spec?.baseSize,
-    asset.spec?.perspective,
-    asset.spec?.facing,
-    asset.spec?.outline ? `描边 ${asset.spec.outline}` : '',
-    asset.spec?.engineTarget,
-  ].filter(Boolean) as string[];
+  const workbenchModels =
+    activeView === 'workbench' ? partition.workbenchSiblings.filter((f) => f.kind === 'model3d') : [];
+  const workbenchDeliverableImgs =
+    activeView === 'workbench' ? partition.workbenchSiblings.filter((f) => f.kind === 'image') : [];
+  const workbenchAudios =
+    activeView === 'workbench' ? partition.workbenchSiblings.filter((f) => f.kind === 'audio') : [];
 
   return (
     <aside className="inspector-pane">
@@ -440,26 +289,51 @@ export const InspectorPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Pinned Top Interactive Preview Stage */}
+      {/* Pinned Top Semantic Navigation + Unified 4-Zone Adaptive Preview Stage */}
       <div className="inspector-stage-pin">
+        <SemanticStageNav
+          asset={asset}
+          partition={partition}
+          activeView={activeView}
+          activeRelPath={activeFile?.relPath || ''}
+          healthReport={healthReport}
+          repairOpen={repairOpen}
+          onSelectView={handleSelectSemanticView}
+          onSelectRelPath={setActiveRelPath}
+          onToggleRepair={() => setRepairOpen((v) => !v)}
+        />
+
         {activeFile && activeFile.kind === 'model3d' ? (
           <Model3DViewer
             app={app}
+            asset={asset}
             assetId={asset.id}
             relPath={activeFile.relPath}
             ext={activeFile.ext}
+            siblingModels={workbenchModels}
+            onSelectModel={setActiveRelPath}
             onExpand={() => onExpandLightbox(activeFile.relPath)}
+            onBootstrapUpdated={onBootstrapUpdated}
+            onToast={onToast}
           />
         ) : activeFile && activeFile.kind === 'image' ? (
           <SpriteViewer
             app={app}
+            asset={asset}
             assetId={asset.id}
             relPath={activeFile.relPath}
             isPixelCategory={asset.category === 'pixel'}
             sprite={activeSpriteCfg}
             extraImageFiles={extraImages}
+            siblingDeliverables={workbenchDeliverableImgs}
+            onSelectRelPath={setActiveRelPath}
             onExpand={() => onExpandLightbox(activeFile.relPath)}
             onSaveSprite={(rel, next) => void onSaveFileSprite(asset.id, rel, next)}
+            onUpdateSpecAnchors={(anchors) =>
+              void onUpdate(asset.id, { spec: { ...(asset.spec || {}), anchors } })
+            }
+            onBootstrapUpdated={onBootstrapUpdated}
+            onToast={onToast}
           />
         ) : activeFile ? (
           <MediaAndVfxViewer
@@ -467,6 +341,8 @@ export const InspectorPanel: React.FC<Props> = ({
             asset={asset}
             activeFile={activeFile}
             previewBaseUrl={previewBaseUrl}
+            siblingAudios={workbenchAudios}
+            onSelectRelPath={setActiveRelPath}
             onExpand={() => onExpandLightbox(activeFile.relPath)}
             onGenerateBlendPreview={async (blendRel) => {
               await onGenerateBlendPreview(asset.id, blendRel);
@@ -475,58 +351,25 @@ export const InspectorPanel: React.FC<Props> = ({
             onToast={onToast}
           />
         ) : null}
-
-        {/* Clean Role-Separated File Switcher: Showcase files front & center; Engine/Source collapsed neatly! */}
-        {(visiblePrimaryTabs.length > 1 || internalFiles.length > 0) && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <div className="pill-scroll">
-              {visiblePrimaryTabs.map((f) => (
-                <button
-                  key={f.relPath}
-                  type="button"
-                  className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
-                  onClick={() => setActiveRelPath(f.relPath)}
-                  title={`${f.relPath}${f.width && f.height ? ` (${f.width}×${f.height})` : ''} · ${formatBytes(f.size)}`}
-                >
-                  <FileIcon size={11} />
-                  {f.name}
-                </button>
-              ))}
-              {internalFiles.length > 0 && (
-                <button
-                  type="button"
-                  className={`tag-chip tag-chip-muted ${showInternalFiles ? 'active' : ''}`}
-                  onClick={() => setShowInternalFiles((v) => !v)}
-                  title="展开/收起引擎贴图蒙版、Shader 与源码文件"
-                >
-                  <Layers size={11} />
-                  组件/源码 ({internalFiles.length})
-                </button>
-              )}
-            </div>
-
-            {showInternalFiles && internalFiles.length > 0 && (
-              <div className="pill-scroll internal-file-strip">
-                {internalFiles.map((f) => (
-                  <button
-                    key={f.relPath}
-                    type="button"
-                    className={`tag-chip ${activeFile?.relPath === f.relPath ? 'active' : ''}`}
-                    onClick={() => setActiveRelPath(f.relPath)}
-                    title={`${f.role === 'source' ? '源码/配置' : '引擎组件'} · ${f.relPath} (${formatBytes(f.size)})`}
-                  >
-                    {f.role === 'source' ? <Code2 size={11} /> : <Layers size={11} />}
-                    {f.name}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
-      {/* Scrollable Metadata, Collections, Spec & Notes */}
+      {/* Scrollable Metadata, Package Repair Panel, Collections, Spec & Notes */}
       <div className="inspector-scroll">
+        {repairOpen && (
+          <FormatRepairPanel
+            app={app}
+            asset={asset}
+            report={healthReport}
+            onClose={() => setRepairOpen(false)}
+            onBootstrapUpdated={onBootstrapUpdated}
+            onUpdateMeta={onUpdate}
+            onSaveFileRole={onSaveFileRole}
+            onJumpToFile={handleJumpToFile}
+            onToast={onToast}
+            onReloadReport={loadHealthReport}
+          />
+        )}
+
         <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr', gap: 8 }}>
           <div className="field-block">
             <div className="field-label">名称</div>
@@ -580,7 +423,7 @@ export const InspectorPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Collections / Project Pack Picker (with clear remove X, add +, and quick atomic Move!) */}
+        {/* Collections / Project Pack Picker */}
         <div className="field-block">
           <div className="field-label">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -656,7 +499,7 @@ export const InspectorPanel: React.FC<Props> = ({
                     type="button"
                     className={`tag-chip ${on ? 'active' : ''}`}
                     title={on ? `点击从合集「${col}」移出` : `点击加入合集「${col}」`}
-                    onClick={() => toggleTag('collections', col)}
+                    onClick={() => toggleCollection(col)}
                   >
                     <FolderKanban size={10.5} />
                     {col}
@@ -668,270 +511,18 @@ export const InspectorPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Compact Selected Tags + Expandable Grouped Tag Editor */}
-        <div className="field-block">
-          <div className="field-label">
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <Tag size={12} /> 标签（用途 / 风格 / 游戏类型）
-            </span>
-            <button
-              type="button"
-              className={`btn btn-sm ${editingTags ? 'btn-primary' : ''}`}
-              style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-              onClick={() => setEditingTags((v) => !v)}
-            >
-              {editingTags ? (
-                <>
-                  <ChevronUp size={11} /> 收起选择
-                </>
-              ) : (
-                <>
-                  <ChevronDown size={11} /> 编辑标签
-                </>
-              )}
-            </button>
-          </div>
-
-          {!editingTags ? (
-            <div className="chip-cloud" style={{ padding: 0 }}>
-              {selectedAllTags.length === 0 ? (
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  暂未打标签（点右侧“编辑标签”随时添加）
-                </span>
-              ) : (
-                selectedAllTags.map(({ field, tag }) => (
-                  <span
-                    key={`${field}-${tag}`}
-                    className="tag-chip active"
-                    onClick={() => toggleTag(field, tag)}
-                    title="点击移除该标签"
-                  >
-                    {tag} <X size={10} />
-                  </span>
-                ))
-              )}
-            </div>
-          ) : (
-            <div className="inspector-subcard">
-              {renderUsagePicker()}
-              {renderTagPicker('美术风格', 'styleTags', allStyleTags)}
-              {renderTagPicker('适用游戏类型', 'genreTags', allGenreTags)}
-            </div>
-          )}
-        </div>
-
-        {/* Structured Technical Spec & Source Project Link (AI Reference Boost!) */}
-        <div className="field-block">
-          <div className="field-label">
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <SlidersHorizontal size={12} /> 技术规格与源工程（AI 复刻基准）
-            </span>
-            <div style={{ display: 'flex', gap: 5 }}>
-              {asset.sourceProjectPath && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                  onClick={() => onOpenLocal('source_project', asset.id)}
-                  title={`打开关联源工程：${asset.sourceProjectPath}`}
-                >
-                  <ExternalLink size={10.5} /> 源工程
-                </button>
-              )}
-              <button
-                type="button"
-                className={`btn btn-sm ${editingSpec ? 'btn-primary' : ''}`}
-                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                onClick={() => setEditingSpec((v) => !v)}
-              >
-                {editingSpec ? (
-                  <>
-                    <ChevronUp size={11} /> 收起
-                  </>
-                ) : (
-                  <>
-                    <ChevronDown size={11} /> 编辑规格
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {!editingSpec ? (
-            <div className="chip-cloud" style={{ padding: 0 }}>
-              {specBadges.length === 0 && !asset.sourceProjectPath ? (
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  可记录基准尺寸、视角、朝向、描边与源工程路径，供 AI 精准复刻
-                </span>
-              ) : (
-                <>
-                  {specBadges.map((b) => (
-                    <span key={b} className="mini-tag" style={{ maxWidth: 'none' }}>
-                      {b}
-                    </span>
-                  ))}
-                  {asset.spec?.anchors && (
-                    <span className="mini-tag" style={{ maxWidth: 'none' }}>
-                      锚点: {asset.spec.anchors}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          ) : (
-            <div className="inspector-subcard">
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <div className="field-block">
-                  <div className="field-label">基准尺寸</div>
-                  <input
-                    className="glass-input"
-                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
-                    placeholder="如 64x32 / 831x1216"
-                    value={specDraft.baseSize || ''}
-                    onChange={(e) => setSpecDraft((s) => ({ ...s, baseSize: e.target.value }))}
-                    onBlur={handleBlurSpec}
-                  />
-                </div>
-                <div className="field-block">
-                  <div className="field-label">目标引擎</div>
-                  <input
-                    className="glass-input"
-                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
-                    placeholder="如 Godot 4 / Unity"
-                    value={specDraft.engineTarget || ''}
-                    onChange={(e) => setSpecDraft((s) => ({ ...s, engineTarget: e.target.value }))}
-                    onBlur={handleBlurSpec}
-                  />
-                </div>
-                <div className="field-block">
-                  <div className="field-label">视角</div>
-                  <input
-                    list="vault-spec-perspectives"
-                    className="glass-input"
-                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
-                    placeholder="如 横版侧面"
-                    value={specDraft.perspective || ''}
-                    onChange={(e) => setSpecDraft((s) => ({ ...s, perspective: e.target.value }))}
-                    onBlur={handleBlurSpec}
-                  />
-                  <datalist id="vault-spec-perspectives">
-                    {DEFAULT_PERSPECTIVES.map((p) => (
-                      <option key={p} value={p} />
-                    ))}
-                  </datalist>
-                </div>
-                <div className="field-block">
-                  <div className="field-label">朝向</div>
-                  <input
-                    list="vault-spec-facings"
-                    className="glass-input"
-                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
-                    placeholder="如 朝右"
-                    value={specDraft.facing || ''}
-                    onChange={(e) => setSpecDraft((s) => ({ ...s, facing: e.target.value }))}
-                    onBlur={handleBlurSpec}
-                  />
-                  <datalist id="vault-spec-facings">
-                    {DEFAULT_FACINGS.map((f) => (
-                      <option key={f} value={f} />
-                    ))}
-                  </datalist>
-                </div>
-                <div className="field-block">
-                  <div className="field-label">外描边规范</div>
-                  <input
-                    className="glass-input"
-                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
-                    placeholder="如 1px #101420"
-                    value={specDraft.outline || ''}
-                    onChange={(e) => setSpecDraft((s) => ({ ...s, outline: e.target.value }))}
-                    onBlur={handleBlurSpec}
-                  />
-                </div>
-                <div className="field-block">
-                  <div className="field-label">关键锚点</div>
-                  <input
-                    className="glass-input"
-                    style={{ height: 29, padding: '0 8px', fontSize: 12 }}
-                    placeholder="如 握把[18,19] 枪口[61,12]"
-                    value={specDraft.anchors || ''}
-                    onChange={(e) => setSpecDraft((s) => ({ ...s, anchors: e.target.value }))}
-                    onBlur={handleBlurSpec}
-                  />
-                </div>
-              </div>
-              <div className="field-block">
-                <div className="field-label">关联源开发工程路径（可选）</div>
-                <input
-                  className="glass-input"
-                  style={{ height: 29, padding: '0 8px', fontSize: 11.5, fontFamily: 'var(--font-mono)' }}
-                  placeholder="如 D:\Projects\astral-valkyrie-godot"
-                  value={sourceProjDraft}
-                  onChange={(e) => setSourceProjDraft(e.target.value)}
-                  onBlur={handleBlurSpec}
-                />
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveSpec}>
-                  保存规格
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Color Palette */}
-        <div className="field-block">
-          <div className="field-label">
-            <span>调色板（可选）</span>
-            <label
-              className="btn btn-sm"
-              style={{ height: 22, padding: '0 7px', fontSize: 11, cursor: 'pointer' }}
-            >
-              <Plus size={11} /> 拾色
-              <input
-                type="color"
-                style={{ width: 0, height: 0, opacity: 0, position: 'absolute' }}
-                onChange={(e) => handleAddColor(e.target.value)}
-              />
-            </label>
-          </div>
-          {asset.palette.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-              {asset.palette.map((hex) => (
-                <div
-                  key={hex}
-                  className="tag-chip"
-                  style={{ padding: '2px 7px', gap: 5 }}
-                  onClick={async () => {
-                    const ok = await copyTextReliably(app, hex);
-                    onToast(ok ? `已复制色值 ${hex}` : '复制失败');
-                  }}
-                  title="点击复制色值"
-                >
-                  <span
-                    style={{
-                      width: 11,
-                      height: 11,
-                      borderRadius: 3,
-                      background: hex,
-                      border: '1px solid rgba(255,255,255,0.28)',
-                    }}
-                  />
-                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5 }}>{hex}</span>
-                  <X
-                    size={10}
-                    style={{ opacity: 0.6 }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleRemoveColor(hex);
-                    }}
-                  />
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <InspectorMetaEditors
+          app={app}
+          asset={asset}
+          allUsageTags={allUsageTags}
+          allStyleTags={allStyleTags}
+          allGenreTags={allGenreTags}
+          onUpdate={onUpdate}
+          onSyncFromSource={onSyncFromSource}
+          onOpenLocal={onOpenLocal}
+          onAddCustomTag={onAddCustomTag}
+          onToast={onToast}
+        />
 
         {/* Notes */}
         <div className="field-block">
@@ -962,41 +553,23 @@ export const InspectorPanel: React.FC<Props> = ({
           />
         </div>
 
-        {asset.comfyPrompt && (
-          <div className="inspector-subcard">
-            <div className="field-label">
-              <span>自动提取的 ComfyUI 参数</span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                onClick={async () => {
-                  const ok = await copyTextReliably(app, asset.comfyPrompt);
-                  onToast(ok ? '已复制 ComfyUI 参数' : '复制失败');
-                }}
-              >
-                <Copy size={11} /> 复制
-              </button>
-            </div>
-            <div
-              style={{
-                fontSize: 11.5,
-                color: 'var(--text-secondary)',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                lineHeight: 1.5,
-                maxHeight: 110,
-                overflowY: 'auto',
-              }}
-            >
-              {asset.comfyPrompt}
-            </div>
-          </div>
-        )}
-
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 2 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 2, gap: 8, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            共 {asset.files.length} 个文件 · 体积 {formatBytes(asset.totalSize)}
+            共 {asset.files.length} 个文件（导出 {exportableCount} 个） · 体积 {formatBytes(asset.totalSize)}
+            {hasConfiguredSpriteSheets && (
+              <>
+                {' · '}
+                <label style={{ cursor: 'pointer', color: 'var(--accent-text)' }} title="导出到 Godot 4 工程时自动生成可直接挂载 AnimatedSprite2D 的 SpriteFrames (.tres) 资源">
+                  <input
+                    type="checkbox"
+                    checked={withGodotTres}
+                    onChange={(e) => setWithGodotTres(e.target.checked)}
+                    style={{ verticalAlign: 'middle', marginRight: 3 }}
+                  />
+                  导出附带 Godot .tres
+                </label>
+              </>
+            )}
           </span>
           {!confirmDelete ? (
             <button
@@ -1056,7 +629,7 @@ export const InspectorPanel: React.FC<Props> = ({
           className="btn"
           onClick={() => void handleExportClick()}
           disabled={exporting}
-          title="一键导出引擎可用文件到 Godot / 游戏工程目录（自动跳过预览 HTML 与源码）"
+          title={`一键导出 ${exportableCount} 个成品/引擎组件文件到游戏工程（自动按英文 slug "${asset.slug}" 落盘，跳过预览与源码）`}
         >
           <FolderOutput size={14} /> {exporting ? '导出中...' : '导出工程'}
         </button>

@@ -19,7 +19,15 @@ export type FileKind =
   | 'live2d'
   | 'other';
 
-export type FileRole = 'showcase' | 'engine' | 'source';
+/**
+ * 4-tier file role system (v1.3+):
+ * - deliverable: Primary game-ready outputs (.glb, sprite sheets, cutouts, audio, .tscn/.tres) -> Exported
+ * - engine: Engine runtime dependencies (.gdshader, masks/PBR maps, Live2D rig.json/parts/runtime) -> Exported
+ * - preview: Human/AI inspection previews (.html viewers, cover/hero/showcase posters, demo .gif) -> Skipped on export by default
+ * - source: Authoring source & build scripts (.blend, .aseprite, .py/.ts build scripts, docs) -> Skipped on export
+ */
+export type FileRole = 'deliverable' | 'engine' | 'preview' | 'source';
+export type DiskFileRole = FileRole | 'showcase';
 
 export interface AssetFileInfo {
   name: string;
@@ -54,6 +62,7 @@ export interface AssetSpec {
 
 export interface AssetMetaDisk {
   name?: string;
+  slug?: string;
   category?: AssetCategory;
   collections?: string[];
   usageTags?: string[];
@@ -68,7 +77,8 @@ export interface AssetMetaDisk {
   preview3dFile?: string;
   sprite?: Partial<SpriteConfig>;
   spriteMap?: Record<string, Partial<SpriteConfig>>;
-  fileRoles?: Record<string, FileRole>;
+  fileRoles?: Record<string, DiskFileRole>;
+  fileLabels?: Record<string, string>;
   spec?: AssetSpec;
   sourceProjectPath?: string;
   comfyPrompt?: string;
@@ -78,6 +88,7 @@ export interface AssetMetaDisk {
 
 export interface AssetItem {
   id: string;
+  slug: string;
   name: string;
   category: AssetCategory;
   collections: string[];
@@ -92,8 +103,11 @@ export interface AssetItem {
   previewFile: string;
   preview3dFile: string;
   files: AssetFileInfo[];
+  filesTruncated?: boolean;
   sprite: SpriteConfig;
   spriteMap: Record<string, SpriteConfig>;
+  fileRolesOverride?: Record<string, FileRole>;
+  fileLabels?: Record<string, string>;
   spec: AssetSpec;
   sourceProjectPath: string;
   comfyPrompt: string;
@@ -103,6 +117,58 @@ export interface AssetItem {
   createdAt: string;
   updatedAt: string;
   totalSize: number;
+}
+
+export type FormatIssueCode =
+  | 'loose_single_file'
+  | 'flat_unorganized_layout'
+  | 'non_ascii_folder_name'
+  | 'quoted_or_stale_meta_keys'
+  | 'misconfigured_preview_sprite'
+  | 'unconfigured_pixel_strip'
+  | 'suboptimal_showcase_default'
+  | 'category_mismatch';
+
+export interface AssetFormatIssue {
+  code: FormatIssueCode;
+  severity: 'warning' | 'info';
+  title: string;
+  detail: string;
+  autoFixable: boolean;
+  targetRelPath?: string;
+  suggestedSprite?: {
+    cols: number;
+    rows: number;
+    fps: number;
+  };
+}
+
+export interface FileMovePlanItem {
+  fromRel: string;
+  toRel: string;
+  role: FileRole;
+  bucket: 'main' | 'engine' | 'gallery' | 'source' | 'root';
+}
+
+export interface AssetHealthReport {
+  assetId: string;
+  isStandardLayout: boolean;
+  hasNonAsciiFolder: boolean;
+  suggestedSlug: string;
+  issues: AssetFormatIssue[];
+  movePlan: FileMovePlanItem[];
+  protectedFiles: string[];
+}
+
+export interface VaultCustomControl {
+  id: string;
+  label: string;
+  type: 'slider' | 'select' | 'toggle' | 'color' | 'button';
+  value?: number | string | boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: Array<{ label: string; value: string }>;
 }
 
 export interface CustomTaxonomy {
@@ -144,6 +210,9 @@ export interface AppPayload {
   initialCategory?: AssetCategory | 'all';
   initialCollection?: string;
   selectedAssetId?: string;
+  previewBaseUrl?: string;
+  vaultDir?: string;
+  themeMode?: 'auto' | 'dark' | 'light';
   cardTitle?: string;
   cardSubtitle?: string;
   cardAssets?: AssetItem[];

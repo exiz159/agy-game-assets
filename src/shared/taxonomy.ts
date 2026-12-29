@@ -57,6 +57,7 @@ export const DEFAULT_STYLE_TAGS: string[] = [
   '二次元/日系',
   '国风/水墨',
   '低多边形/体素',
+  '3D硬表面',
   '卡通/手绘',
   '厚涂/插画',
   '写实',
@@ -111,11 +112,29 @@ export const DEFAULT_FACINGS: string[] = [
   '对称/无朝向',
 ];
 
+export const FILE_ROLES_ORDER: FileRole[] = ['deliverable', 'engine', 'preview', 'source'];
+
 export const FILE_ROLE_LABELS: Record<FileRole, string> = {
-  showcase: '成品与预览',
-  engine: '引擎组件 / 贴图',
-  source: '源码 / 配置',
+  deliverable: '游戏成品 (导出)',
+  engine: '引擎组件 / 依赖 (导出)',
+  preview: '预览展示 (跳过导出)',
+  source: '源工程 / 脚本 (跳过导出)',
 };
+
+export const FILE_ROLE_SHORT_LABELS: Record<FileRole, string> = {
+  deliverable: '成品',
+  engine: '组件',
+  preview: '预览',
+  source: '源码',
+};
+
+export function isPrimaryStageRole(role: FileRole): boolean {
+  return role === 'deliverable' || role === 'preview';
+}
+
+export function isEngineExportRole(role: FileRole): boolean {
+  return role === 'deliverable' || role === 'engine';
+}
 
 export function getCategoryLabel(cat: AssetCategory): string {
   return CATEGORIES.find((c) => c.id === cat)?.label ?? '其他';

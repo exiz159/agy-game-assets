@@ -14,7 +14,7 @@ export interface HostCaps {
 }
 
 export function createVaultApp() {
-  return new App({ name: '游戏素材库', version: '1.2.1' }, {});
+  return new App({ name: '游戏素材库', version: '2.0.0' }, {});
 }
 
 export function syncHostTheme(app: App, override: 'auto' | 'dark' | 'light' = 'auto') {
@@ -78,7 +78,8 @@ export function buildAssetReferenceBlock(asset: AssetItem): string {
     : asset.folderPath;
 
   const lines: string[] = [
-    `【游戏素材参考】${asset.name}`,
+    `【游戏素材参考】${asset.name}${asset.slug ? ` (${asset.slug})` : ''}`,
+    `- 素材ID：${asset.id}`,
     `- 分类：${getCategoryLabel(asset.category)}${asset.sourceTool ? ` ｜ 来源工具：${asset.sourceTool}` : ''}`,
     `- 主文件路径：${mainFull}`,
     `- 所在目录：${asset.folderPath}`,
@@ -114,12 +115,14 @@ export function buildAssetReferenceBlock(asset: AssetItem): string {
   if (asset.files.length > 0) {
     const fmt = (f: AssetFileInfo) =>
       f.width && f.height ? `${f.relPath} (${f.width}×${f.height})` : f.relPath;
-    const showcase = asset.files.filter((f) => f.role === 'showcase');
+    const deliverables = asset.files.filter((f) => f.role === 'deliverable');
     const engine = asset.files.filter((f) => f.role === 'engine');
+    const previews = asset.files.filter((f) => f.role === 'preview');
     const source = asset.files.filter((f) => f.role === 'source');
-    if (showcase.length > 0) lines.push(`- 成品与预览：${showcase.map(fmt).join(', ')}`);
-    if (engine.length > 0) lines.push(`- 引擎组件：${engine.map(fmt).join(', ')}`);
-    if (source.length > 0) lines.push(`- 源码/配置：${source.map(fmt).join(', ')}`);
+    if (deliverables.length > 0) lines.push(`- 游戏成品 (导出)：${deliverables.map(fmt).join(', ')}`);
+    if (engine.length > 0) lines.push(`- 引擎组件 (导出)：${engine.map(fmt).join(', ')}`);
+    if (previews.length > 0) lines.push(`- 预览与展示：${previews.map(fmt).join(', ')}`);
+    if (source.length > 0) lines.push(`- 源码/工程：${source.map(fmt).join(', ')}`);
   }
   return lines.join('\n');
 }

@@ -17,8 +17,12 @@ import type { App } from '@modelcontextprotocol/ext-apps';
 import { getCategoryShortLabel } from '../../shared/taxonomy.js';
 import type { AssetCategory, AssetItem } from '../../shared/types.js';
 import { buildPreviewHttpUrl, callAppTool } from '../bridge.js';
+import {
+  drawFirstSpriteFrameToCanvas,
+  getCachedThumb,
+  setCachedThumb,
+} from '../utils/thumbCache.js';
 
-const thumbCache = new Map<string, string>();
 export const ASSET_DRAG_MIME = 'application/x-game-asset-ids';
 
 interface Props {
@@ -92,7 +96,7 @@ export const AssetCard: React.FC<Props> = ({
       if (cancelledRef?.current || !res.base64) return;
       const dataUrl = `data:${res.mimeType};base64,${res.base64}`;
       const cacheKey = `${asset.id}::${asset.previewFile}::${asset.updatedAt}::b64`;
-      thumbCache.set(cacheKey, dataUrl);
+      setCachedThumb(cacheKey, dataUrl);
       setThumbSrc(dataUrl);
     } catch {
       // ignore
@@ -107,20 +111,22 @@ export const AssetCard: React.FC<Props> = ({
     }
 
     const b64Key = `${asset.id}::${asset.previewFile}::${asset.updatedAt}::b64`;
-    if (thumbCache.has(b64Key)) {
-      setThumbSrc(thumbCache.get(b64Key) || '');
+    const hitB64 = getCachedThumb(b64Key);
+    if (hitB64) {
+      setThumbSrc(hitB64);
       return;
     }
 
-    const cacheKey = `${asset.id}::${asset.previewFile}::${asset.updatedAt}`;
-    if (thumbCache.has(cacheKey)) {
-      setThumbSrc(thumbCache.get(cacheKey) || '');
+    const cacheKey = `${asset.id}::${asset.previewFile}::${asset.updatedAt}::${previewBaseUrl}`;
+    const hitUrl = getCachedThumb(cacheKey);
+    if (hitUrl) {
+      setThumbSrc(hitUrl);
       return;
     }
 
     if (previewBaseUrl) {
       const url = buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile);
-      thumbCache.set(cacheKey, url);
+      setCachedThumb(cacheKey, url);
       setThumbSrc(url);
       return;
     }
@@ -143,8 +149,6 @@ export const AssetCard: React.FC<Props> = ({
     previewFileObj?.width && previewFileObj?.height && Math.max(previewFileObj.width, previewFileObj.height) <= 256,
   );
 
-  // If the preview image itself is a raw horizontal/grid spritesheet (no dedicated cover PNG),
-  // render Frame 0 crisply on a canvas so it looks huge and recognizable instead of a thin sliver!
   useEffect(() => {
     if (!shouldCropFirstFrame || !thumbSrc || !previewSpriteCfg) return;
     const canvas = sheetCanvasRef.current;
@@ -155,21 +159,7 @@ export const AssetCard: React.FC<Props> = ({
     im.crossOrigin = 'anonymous';
     im.onload = () => {
       if (cancelled) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx || !im.naturalWidth || !im.naturalHeight) return;
-      const fw = im.naturalWidth / Math.max(1, previewSpriteCfg.cols);
-      const fh = im.naturalHeight / Math.max(1, previewSpriteCfg.rows);
-      const targetW = 240;
-      const targetH = 180;
-      canvas.width = targetW;
-      canvas.height = targetH;
-      ctx.clearRect(0, 0, targetW, targetH);
-      ctx.imageSmoothingEnabled = !previewPixelated;
-      const rawScale = Math.min((targetW * 0.88) / fw, (targetH * 0.88) / fh);
-      const scale = previewPixelated && rawScale >= 1 ? Math.floor(rawScale) : rawScale;
-      const dw = Math.round(fw * scale);
-      const dh = Math.round(fh * scale);
-      ctx.drawImage(im, 0, 0, fw, fh, Math.round((targetW - dw) / 2), Math.round((targetH - dh) / 2), dw, dh);
+      drawFirstSpriteFrameToCanvas(canvas, im, previewSpriteCfg.cols, previewSpriteCfg.rows, previewPixelated);
     };
     im.onerror = () => {
       if (!cancelled && !thumbSrc.startsWith('data:')) {

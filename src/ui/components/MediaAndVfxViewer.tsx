@@ -13,12 +13,15 @@ import {
   RefreshCw,
   Repeat,
   RotateCcw,
+  Sliders,
   Wand2,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
-import type { AssetFileInfo, AssetItem } from '../../shared/types.js';
+import { getSemanticFileLabel } from '../../shared/semanticLabels.js';
+import type { AssetFileInfo, AssetItem, VaultCustomControl } from '../../shared/types.js';
 import { buildPreviewHttpUrl, callAppTool, copyTextReliably } from '../bridge.js';
 
 interface Props {
@@ -26,6 +29,8 @@ interface Props {
   asset: AssetItem;
   activeFile: AssetFileInfo;
   previewBaseUrl: string;
+  siblingAudios?: AssetFileInfo[];
+  onSelectRelPath?: (relPath: string) => void;
   fullscreen?: boolean;
   onExpand?: () => void;
   onGenerateBlendPreview: (blendRelPath: string) => Promise<void>;
@@ -45,6 +50,20 @@ const SRCDOC_WHEEL_BRIDGE = `<script data-vault-wheel-bridge="1">
 (function(){
   if (window.__vaultWheelBridge) return;
   window.__vaultWheelBridge = true;
+  var controlHandler = null;
+  window.VaultControls = {
+    register: function(controls, onChange) {
+      controlHandler = typeof onChange === 'function' ? onChange : null;
+      try {
+        window.parent.postMessage({ type: 'vault:register-controls', controls: controls || [] }, '*');
+      } catch (_) {}
+    }
+  };
+  window.addEventListener('message', function(ev) {
+    if (ev && ev.data && ev.data.type === 'vault:control-change' && controlHandler) {
+      try { controlHandler(ev.data.id, ev.data.value); } catch (_) {}
+    }
+  });
   window.addEventListener('wheel', function(e){
     var el = e.target;
     while (el && el !== document.body && el !== document.documentElement) {
@@ -77,6 +96,8 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   asset,
   activeFile,
   previewBaseUrl,
+  siblingAudios = [],
+  onSelectRelPath,
   fullscreen = false,
   onExpand,
   onGenerateBlendPreview,
@@ -90,6 +111,8 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [bakingBlend, setBakingBlend] = useState(false);
+  const [customControls, setCustomControls] = useState<VaultCustomControl[]>([]);
+  const [showCustomControls, setShowCustomControls] = useState(true);
 
   // Universal stage zoom/pan for HTML iframes & Videos (works even on legacy HTML previews without built-in zoom!)
   // Supports TWO crisp modes for HTML previews:
@@ -132,6 +155,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     setStagePan({ x: 0, y: 0 });
     setPanMode(false);
     setNativeHtmlZoom(false);
+    setCustomControls([]);
 
     if (activeFile.kind === 'html') {
       const base = buildPreviewHttpUrl(previewBaseUrl, asset.id, activeFile.relPath);
@@ -228,6 +252,10 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
     if (activeFile.kind !== 'html') return;
     const onMessage = (e: MessageEvent) => {
       if (!e.data || !iframeRef.current || e.source !== iframeRef.current.contentWindow) return;
+      if (e.data.type === 'vault:register-controls' && Array.isArray(e.data.controls)) {
+        setCustomControls(e.data.controls as VaultCustomControl[]);
+        return;
+      }
       if (e.data.type === 'vault:native-zoom-ready') {
         setNativeHtmlZoom(true);
         setPanMode(false);
@@ -459,8 +487,118 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           )}
         </div>
 
+        {/* Standard Custom Parameter Bridge (`vault:register-controls`) */}
+        {customControls.length > 0 && showCustomControls && (
+          <div className="stage-adaptive-bar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+              <span className="zone-label">
+                <Sliders size={11} /> 专属参数
+              </span>
+              {customControls.map((ctrl) => {
+                const dispatchCtrl = (val: number | string | boolean) => {
+                  setCustomControls((prev) =>
+                    prev.map((c) => (c.id === ctrl.id ? { ...c, value: val } : c)),
+                  );
+                  try {
+                    iframeRef.current?.contentWindow?.postMessage(
+                      { type: 'vault:control-change', id: ctrl.id, value: val },
+                      '*',
+                    );
+                  } catch {
+                    // ignore
+                  }
+                };
+
+                if (ctrl.type === 'slider') {
+                  const numVal = Number(ctrl.value ?? ctrl.min ?? 0);
+                  return (
+                    <label key={ctrl.id} className="morph-slider-pill">
+                      <span>
+                        {ctrl.label}: {Number(numVal.toFixed(2))}
+                      </span>
+                      <input
+                        type="range"
+                        min={ctrl.min ?? 0}
+                        max={ctrl.max ?? 100}
+                        step={ctrl.step ?? 1}
+                        value={numVal}
+                        onChange={(e) => dispatchCtrl(Number(e.target.value))}
+                      />
+                    </label>
+                  );
+                }
+                if (ctrl.type === 'select' && ctrl.options) {
+                  return (
+                    <label key={ctrl.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                      <span>{ctrl.label}</span>
+                      <select
+                        className="glass-select"
+                        style={{ height: 22, fontSize: 11 }}
+                        value={String(ctrl.value ?? '')}
+                        onChange={(e) => dispatchCtrl(e.target.value)}
+                      >
+                        {ctrl.options.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                }
+                if (ctrl.type === 'toggle') {
+                  const on = Boolean(ctrl.value);
+                  return (
+                    <button
+                      key={ctrl.id}
+                      type="button"
+                      className={`tag-chip ${on ? 'active' : ''}`}
+                      onClick={() => dispatchCtrl(!on)}
+                    >
+                      {ctrl.label}
+                    </button>
+                  );
+                }
+                if (ctrl.type === 'color') {
+                  return (
+                    <label key={ctrl.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                      <span>{ctrl.label}</span>
+                      <input
+                        type="color"
+                        value={String(ctrl.value || '#6384ff')}
+                        onChange={(e) => dispatchCtrl(e.target.value)}
+                        style={{ width: 22, height: 18, border: 'none', background: 'transparent' }}
+                      />
+                    </label>
+                  );
+                }
+                return (
+                  <button
+                    key={ctrl.id}
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 22, fontSize: 11 }}
+                    onClick={() => dispatchCtrl(true)}
+                  >
+                    {ctrl.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="stage-toolbar">
           <div className="stage-group">
+            {customControls.length > 0 && (
+              <button
+                type="button"
+                className={`btn btn-sm ${showCustomControls ? 'btn-primary' : ''}`}
+                onClick={() => setShowCustomControls((v) => !v)}
+              >
+                <Sliders size={11.5} /> 参数({customControls.length})
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-sm"
@@ -628,11 +766,24 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
       return `${m}:${String(s).padStart(2, '0')}`;
     };
 
+    const triggerPitchRandomizedBurst = () => {
+      if (!mediaUrl) return;
+      try {
+        const inst = new Audio(mediaUrl);
+        const rate = Number((0.9 + Math.random() * 0.2).toFixed(2));
+        (inst as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = false;
+        inst.playbackRate = rate;
+        void inst.play();
+      } catch {
+        // ignore
+      }
+    };
+
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
         <div
           className="preview-stage-surface bg-glass"
-          style={{ flexDirection: 'column', gap: 16, padding: '20px 24px' }}
+          style={{ flexDirection: 'column', gap: 14, padding: '18px 22px' }}
         >
           <div className={`eq-bars ${playing ? 'playing' : ''}`}>
             <div className="eq-bar" />
@@ -644,7 +795,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           </div>
           <div style={{ fontSize: 13.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
             <Music size={15} style={{ color: 'var(--accent-text)' }} />
-            {activeFile.name}
+            {getSemanticFileLabel(activeFile, asset.slug, asset.fileLabels)}
           </div>
           {mediaUrl && (
             <audio
@@ -678,16 +829,45 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
             </span>
           </div>
         </div>
+
+        {siblingAudios.length > 1 && onSelectRelPath && (
+          <div className="stage-adaptive-bar">
+            <div className="pill-scroll" style={{ width: '100%' }}>
+              {siblingAudios.map((af) => (
+                <button
+                  key={af.relPath}
+                  type="button"
+                  className={`tag-chip ${af.relPath === activeFile.relPath ? 'active' : ''}`}
+                  onClick={() => onSelectRelPath(af.relPath)}
+                >
+                  {getSemanticFileLabel(af, asset.slug, asset.fileLabels)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="stage-toolbar">
-          <button
-            type="button"
-            className={`btn btn-sm ${loop ? 'btn-primary' : ''}`}
-            onClick={() => setLoop((v) => !v)}
-          >
-            <Repeat size={12} /> 循环试听
-          </button>
+          <div className="stage-group">
+            <button
+              type="button"
+              className={`btn btn-sm ${loop ? 'btn-primary' : ''}`}
+              onClick={() => setLoop((v) => !v)}
+            >
+              <Repeat size={12} /> 循环试听
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!mediaUrl}
+              onClick={triggerPitchRandomizedBurst}
+              title="模拟游戏引擎 ±10% 随机音高连发播放（快速连点可测试听觉疲劳度）"
+            >
+              <Zap size={12} /> ±10% 连发测试
+            </button>
+          </div>
           <button type="button" className="btn btn-sm" onClick={() => onOpenLocal('default', activeFile.relPath)}>
-            <ExternalLink size={12} /> 系统播放器打开
+            <ExternalLink size={12} /> 系统播放器
           </button>
         </div>
       </div>
