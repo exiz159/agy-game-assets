@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   Crosshair,
   Film,
   Layers,
@@ -38,7 +39,6 @@ interface Props {
   relPath: string;
   isPixelCategory: boolean;
   sprite: SpriteConfig;
-  extraImageFiles: string[];
   siblingDeliverables?: AssetFileInfo[];
   onSelectRelPath?: (relPath: string) => void;
   fullscreen?: boolean;
@@ -62,7 +62,6 @@ export const SpriteViewer: React.FC<Props> = ({
   relPath,
   isPixelCategory,
   sprite,
-  extraImageFiles,
   siblingDeliverables = [],
   onSelectRelPath,
   fullscreen = false,
@@ -75,7 +74,6 @@ export const SpriteViewer: React.FC<Props> = ({
   const [imgUrl, setImgUrl] = useState('');
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
   const [loadedImg, setLoadedImg] = useState<HTMLImageElement | null>(null);
-  const [frameUrls, setFrameUrls] = useState<string[]>([]);
   const [bg, setBg] = useState<StageBg>('checker');
   const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit');
   const [zoom, setZoom] = useState<number>(1);
@@ -84,9 +82,6 @@ export const SpriteViewer: React.FC<Props> = ({
   const [pixelated, setPixelated] = useState<boolean>(sprite.pixelated ?? isPixelCategory);
 
   const [animateMode, setAnimateMode] = useState<boolean>(Boolean(sprite.enabled));
-  const [useMultiFiles, setUseMultiFiles] = useState<boolean>(
-    Boolean(sprite.frameFiles && sprite.frameFiles.length >= 2),
-  );
   const [cols, setCols] = useState<number>(sprite.cols || 4);
   const [rows, setRows] = useState<number>(sprite.rows || 1);
   const [frameCount, setFrameCount] = useState<number>(sprite.frameCount || 0);
@@ -102,11 +97,11 @@ export const SpriteViewer: React.FC<Props> = ({
   // Live Pixel Recolor State (persisted across sibling action switches within same asset!)
   const [showRecolorDrawer, setShowRecolorDrawer] = useState(false);
   const [recolorState, setRecolorState] = useState<PixelRecolorState>(DEFAULT_PIXEL_RECOLOR);
+  const [capturingCover, setCapturingCover] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgObjRef = useRef<HTMLImageElement | null>(null);
-  const multiImgsRef = useRef<HTMLImageElement[]>([]);
   const recolorCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const dragRef = useRef<{
     active: boolean;
@@ -175,7 +170,6 @@ export const SpriteViewer: React.FC<Props> = ({
     setFrameCount(sprite.frameCount || 0);
     setFps(sprite.fps || 8);
     setPixelated(sprite.pixelated ?? isPixelCategory);
-    setUseMultiFiles(!isGif && Boolean(sprite.frameFiles && sprite.frameFiles.length >= 2));
     setFrameIdx(0);
     setFitMode('fit');
     setZoom(1);
@@ -229,50 +223,8 @@ export const SpriteViewer: React.FC<Props> = ({
     };
   }, [app, assetId, relPath]);
 
-  useEffect(() => {
-    if (!useMultiFiles || extraImageFiles.length < 2) {
-      setFrameUrls([]);
-      multiImgsRef.current = [];
-      return;
-    }
-    let cancelled = false;
-    const loadAll = async () => {
-      const urls: string[] = [];
-      const imgs: HTMLImageElement[] = [];
-      for (const f of extraImageFiles.slice(0, 32)) {
-        try {
-          const res = await callAppTool<{ mimeType: string; base64?: string }>(app, 'app_read_file_data', {
-            assetId,
-            relPath: f,
-          });
-          if (cancelled || !res.base64) return;
-          const u = `data:${res.mimeType};base64,${res.base64}`;
-          urls.push(u);
-          const im = new Image();
-          await new Promise<void>((resolve) => {
-            im.onload = () => resolve();
-            im.onerror = () => resolve();
-            im.src = u;
-          });
-          imgs.push(im);
-        } catch {
-          // ignore
-        }
-      }
-      if (!cancelled) {
-        setFrameUrls(urls);
-        multiImgsRef.current = imgs;
-      }
-    };
-    void loadAll();
-    return () => {
-      cancelled = true;
-    };
-  }, [app, assetId, useMultiFiles, extraImageFiles]);
-
-  const totalFrames = useMultiFiles
-    ? Math.max(1, frameUrls.length)
-    : Math.max(1, frameCount > 0 ? Math.min(frameCount, cols * rows) : cols * rows);
+  const maxGridFrames = Math.max(1, cols * rows);
+  const totalFrames = Math.max(1, frameCount > 0 ? Math.min(frameCount, maxGridFrames) : maxGridFrames);
 
   useEffect(() => {
     if (!animateMode || !playing || totalFrames <= 1) return;
@@ -304,12 +256,9 @@ export const SpriteViewer: React.FC<Props> = ({
     const stageH = Math.max(200, stageSize.h);
     let fw = imgDims.w;
     let fh = imgDims.h;
-    if (animateMode && !useMultiFiles) {
+    if (animateMode) {
       fw = imgDims.w / Math.max(1, cols);
       fh = imgDims.h / Math.max(1, rows);
-    } else if (animateMode && useMultiFiles && multiImgsRef.current[frameIdx]) {
-      fw = multiImgsRef.current[frameIdx].naturalWidth || imgDims.w;
-      fh = multiImgsRef.current[frameIdx].naturalHeight || imgDims.h;
     }
     const baseScale = computeBaseScale(fw, fh);
     const effScale = baseScale * zoom;
@@ -318,7 +267,7 @@ export const SpriteViewer: React.FC<Props> = ({
     const left = (stageSize.w - dw) / 2 + pan.x;
     const top = (stageSize.h - dh) / 2 + pan.y;
     return { stageW, stageH, fw, fh, effScale, dw, dh, left, top };
-  }, [imgDims, stageSize, animateMode, useMultiFiles, cols, rows, frameIdx, zoom, pan, fitMode, pixelated]);
+  }, [imgDims, stageSize, animateMode, cols, rows, zoom, pan, fitMode, pixelated]);
 
   useEffect(() => {
     if (!useCanvasRenderer) return;
@@ -346,24 +295,6 @@ export const SpriteViewer: React.FC<Props> = ({
       recolorCacheRef.current = { key: cacheKey, canvas: recolored };
       return recolored;
     };
-
-    if (animateMode && useMultiFiles) {
-      const im = multiImgsRef.current[frameIdx % Math.max(1, multiImgsRef.current.length)];
-      if (!im || !im.naturalWidth) return;
-      const src = getSourceDrawable(im);
-      const baseScale = computeBaseScale(im.naturalWidth, im.naturalHeight);
-      const s = baseScale * zoom;
-      const dw = im.naturalWidth * s;
-      const dh = im.naturalHeight * s;
-      ctx.drawImage(
-        src,
-        Math.round((stageW - dw) / 2 + pan.x),
-        Math.round((stageH - dh) / 2 + pan.y),
-        Math.round(dw),
-        Math.round(dh),
-      );
-      return;
-    }
 
     const im = imgObjRef.current;
     if (!im || !im.naturalWidth) return;
@@ -424,8 +355,6 @@ export const SpriteViewer: React.FC<Props> = ({
     pixelated,
     imgDims,
     loadedImg,
-    useMultiFiles,
-    frameUrls,
     stageSize,
   ]);
 
@@ -442,8 +371,6 @@ export const SpriteViewer: React.FC<Props> = ({
       fps: overrides?.fps ?? fps,
       scale: sprite.scale || 4,
       pixelated: overrides?.pixelated ?? pixelated,
-      frameFiles:
-        overrides?.frameFiles !== undefined ? overrides.frameFiles : useMultiFiles ? extraImageFiles : undefined,
     });
   };
 
@@ -536,6 +463,75 @@ export const SpriteViewer: React.FC<Props> = ({
     : `${Math.round(zoom * 100)}%`;
 
   const isViewModified = zoom !== 1 || pan.x !== 0 || pan.y !== 0 || fitMode !== 'fit';
+
+  const handleCaptureCover = async () => {
+    if (!asset || capturingCover) return;
+    setCapturingCover(true);
+    try {
+      const srcImg = imgObjRef.current;
+      if (!srcImg || !srcImg.naturalWidth) {
+        onToast?.('图片尚未加载完成，请稍后重试');
+        return;
+      }
+
+      const sourceDrawable: CanvasImageSource = recolorActive
+        ? applyPixelRecolorToCanvas(srcImg, recolorState)
+        : srcImg;
+
+      let sx = 0;
+      let sy = 0;
+      let sw = srcImg.naturalWidth;
+      let sh = srcImg.naturalHeight;
+
+      if (animateMode) {
+        const safeCols = Math.max(1, cols);
+        const safeRows = Math.max(1, rows);
+        sw = Math.max(1, Math.floor(srcImg.naturalWidth / safeCols));
+        sh = Math.max(1, Math.floor(srcImg.naturalHeight / safeRows));
+        const idx = frameIdx % totalFrames;
+        sx = (idx % safeCols) * sw;
+        sy = Math.floor(idx / safeCols) * sh;
+      }
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = sw;
+      outCanvas.height = sh;
+      const outCtx = outCanvas.getContext('2d');
+      if (!outCtx) throw new Error('无法创建封面画布');
+      outCtx.imageSmoothingEnabled = !pixelated;
+      outCtx.drawImage(sourceDrawable, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      const base64 = outCanvas.toDataURL('image/png').split(',')[1] || '';
+      if (!base64) throw new Error('生成封面 PNG 失败');
+
+      const coverRel =
+        asset.isLooseFile || asset.files.some((f) => f.relPath.startsWith('gallery/') || f.relPath.startsWith('main/'))
+          ? 'gallery/cover.png'
+          : 'cover.png';
+
+      const res = await callAppTool<{ asset: AssetItem; bootstrap: VaultBootstrap }>(
+        app,
+        'app_write_asset_files',
+        {
+          id: asset.id,
+          files: [{ relPath: coverRel, base64 }],
+          setPreviewFile: coverRel,
+        },
+      );
+      if (res.bootstrap && onBootstrapUpdated) {
+        onBootstrapUpdated(res.bootstrap, res.asset?.id);
+      }
+      onToast?.(
+        animateMode
+          ? `已截取第 ${frameIdx + 1} 帧设为素材封面（卡片缩略图已刷新）`
+          : '已将当前画面设为素材封面（卡片缩略图已刷新）',
+      );
+    } catch (e) {
+      onToast?.(e instanceof Error ? e.message : '设置封面失败');
+    } finally {
+      setCapturingCover(false);
+    }
+  };
 
   return (
     <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
@@ -666,19 +662,62 @@ export const SpriteViewer: React.FC<Props> = ({
           </div>
         )}
 
-        {!fullscreen && onExpand && (
+        <div className="stage-top-actions" onPointerDown={(e) => e.stopPropagation()}>
+          {asset && imgDims && (
+            <button
+              type="button"
+              className="stage-top-btn"
+              disabled={capturingCover}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleCaptureCover();
+              }}
+              title={
+                animateMode
+                  ? '精确截取当前帧（含当前换色状态）保存为 gallery/cover.png 卡片封面'
+                  : '将当前画面（含换色状态）保存为素材封面'
+              }
+            >
+              <Camera size={12} /> {capturingCover ? '保存中' : '设封面'}
+            </button>
+          )}
+          {!fullscreen && onExpand && (
+            <button
+              type="button"
+              className="stage-top-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onExpand();
+              }}
+            >
+              <Maximize2 size={12} /> 放大
+            </button>
+          )}
+        </div>
+
+        {/* Floating Corner Zoom/1:1/Reset Pill (frees up bottom toolbar space in narrow panes!) */}
+        <div className="stage-corner-cam" onPointerDown={(e) => e.stopPropagation()}>
+          <button type="button" className="cam-mini-btn" onClick={() => stepZoom(-1)} title="缩小">
+            <ZoomOut size={11.5} />
+          </button>
           <button
             type="button"
-            className="stage-expand-btn"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onExpand();
-            }}
+            className={`cam-mini-btn ${fitMode === 'actual' ? 'active' : ''}`}
+            style={{ width: 'auto', padding: '0 5px', fontSize: 10 }}
+            onClick={toggleFitActual}
+            title="切换 1:1 原始像素与适应舞台"
           >
-            <Maximize2 size={12} /> 放大预览
+            {fitMode === 'actual' ? '1:1' : `${Math.round(zoom * 100)}%`}
           </button>
-        )}
+          <button type="button" className="cam-mini-btn" onClick={() => stepZoom(1)} title="放大">
+            <ZoomIn size={11.5} />
+          </button>
+          {isViewModified && (
+            <button type="button" className="cam-mini-btn" onClick={resetView} title="重置居中">
+              <RotateCcw size={11} />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Zone 2: Multi-Action / Sibling Deliverable Switcher (auto-hidden on single-image assets!) */}
@@ -756,38 +795,58 @@ export const SpriteViewer: React.FC<Props> = ({
             </button>
 
             <div className="stage-group" style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
-              {!useMultiFiles && (
-                <>
-                  <span>列</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={64}
-                    className="mini-num-input"
-                    value={cols}
-                    onChange={(e) => {
-                      const next = Math.max(1, Math.min(64, Number(e.target.value) || 1));
-                      setCols(next);
-                      schedulePersistSprite({ cols: next });
-                    }}
-                    onBlur={() => persistSprite({ cols })}
-                  />
-                  <span>行</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={64}
-                    className="mini-num-input"
-                    value={rows}
-                    onChange={(e) => {
-                      const next = Math.max(1, Math.min(64, Number(e.target.value) || 1));
-                      setRows(next);
-                      schedulePersistSprite({ rows: next });
-                    }}
-                    onBlur={() => persistSprite({ rows })}
-                  />
-                </>
-              )}
+              <span>列</span>
+              <input
+                type="number"
+                min={1}
+                max={64}
+                className="mini-num-input"
+                value={cols}
+                onChange={(e) => {
+                  const next = Math.max(1, Math.min(64, Number(e.target.value) || 1));
+                  setCols(next);
+                  const maxF = next * rows;
+                  const nextFc = frameCount > maxF ? maxF : frameCount;
+                  if (nextFc !== frameCount) setFrameCount(nextFc);
+                  schedulePersistSprite({ cols: next, frameCount: nextFc });
+                }}
+                onBlur={() => persistSprite({ cols, frameCount })}
+              />
+              <span>行</span>
+              <input
+                type="number"
+                min={1}
+                max={64}
+                className="mini-num-input"
+                value={rows}
+                onChange={(e) => {
+                  const next = Math.max(1, Math.min(64, Number(e.target.value) || 1));
+                  setRows(next);
+                  const maxF = cols * next;
+                  const nextFc = frameCount > maxF ? maxF : frameCount;
+                  if (nextFc !== frameCount) setFrameCount(nextFc);
+                  schedulePersistSprite({ rows: next, frameCount: nextFc });
+                }}
+                onBlur={() => persistSprite({ rows, frameCount })}
+              />
+              <span title="实际有效帧数（留空或 0 表示 列×行 满格，适用于末尾有空位的精灵表）">帧</span>
+              <input
+                type="number"
+                min={0}
+                max={maxGridFrames}
+                placeholder={String(maxGridFrames)}
+                className="mini-num-input"
+                value={frameCount > 0 ? frameCount : ''}
+                title="有效总帧数（留空默认 列×行；例如 4×2 网格实际只有 6 帧时填 6）"
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  const next = raw === '' ? 0 : Math.max(0, Math.min(maxGridFrames, Number(raw) || 0));
+                  setFrameCount(next);
+                  setFrameIdx(0);
+                  schedulePersistSprite({ frameCount: next });
+                }}
+                onBlur={() => persistSprite({ frameCount })}
+              />
               <span>FPS</span>
               <input
                 type="number"
@@ -807,9 +866,9 @@ export const SpriteViewer: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Zone 4: Environment, Anchor Crosshair Calibration & Pixel Recolor Toolbar */}
-      <div className="stage-toolbar">
-        <div className="stage-group">
+      {/* Zone 4: Single-Row Scrollable Environment, Anchor Crosshair & Pixel Recolor Toolbar */}
+      <div className="stage-toolbar stage-toolbar-nowrap">
+        <div className="stage-scroll-row">
           {!isGif && (
             <button
               type="button"
@@ -823,7 +882,7 @@ export const SpriteViewer: React.FC<Props> = ({
                 persistSprite({ enabled: next });
               }}
             >
-              <Film size={11.5} /> 切片
+              <Film size={11} /> 切片
             </button>
           )}
           <button
@@ -837,34 +896,6 @@ export const SpriteViewer: React.FC<Props> = ({
           >
             锐利
           </button>
-          <button type="button" className="btn btn-sm" onClick={() => stepZoom(-1)} title="缩小">
-            <ZoomOut size={11.5} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={resetView}
-            title="重置居中"
-            style={{ minWidth: 42 }}
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => stepZoom(1)} title="放大">
-            <ZoomIn size={11.5} />
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${fitMode === 'actual' ? 'btn-primary' : ''}`}
-            onClick={toggleFitActual}
-            title="切换 1:1 原始像素与适应舞台"
-          >
-            {fitMode === 'actual' ? '适应' : '1:1'}
-          </button>
-          {isViewModified && (
-            <button type="button" className="btn btn-sm" onClick={resetView} title="重置缩放与平移">
-              <RotateCcw size={11} />
-            </button>
-          )}
           {onUpdateSpecAnchors && (
             <button
               type="button"
@@ -875,12 +906,9 @@ export const SpriteViewer: React.FC<Props> = ({
               }}
               title="叠显单帧边框与关键锚点准星，支持点击画面直接拾取像素坐标"
             >
-              <Crosshair size={11.5} /> 锚点{parsedAnchors.length > 0 ? `(${parsedAnchors.length})` : ''}
+              <Crosshair size={11} /> 锚点{parsedAnchors.length > 0 ? `(${parsedAnchors.length})` : ''}
             </button>
           )}
-        </div>
-
-        <div className="stage-group">
           {(['checker', 'dark', 'light', 'glass'] as StageBg[]).map((mode) => (
             <button
               key={mode}
@@ -888,7 +916,7 @@ export const SpriteViewer: React.FC<Props> = ({
               className={`btn btn-sm ${bg === mode ? 'btn-primary' : ''}`}
               onClick={() => setBg(mode)}
             >
-              {mode === 'checker' ? '格' : mode === 'dark' ? '黑' : mode === 'light' ? '白' : '雾'}
+              {mode === 'checker' ? '透明格' : mode === 'dark' ? '黑底' : mode === 'light' ? '白底' : '雾底'}
             </button>
           ))}
           {!isGif && asset && (
@@ -898,7 +926,7 @@ export const SpriteViewer: React.FC<Props> = ({
               onClick={() => setShowRecolorDrawer((v) => !v)}
               title="打开无损色板替换与局部色相换色台（支持一键另存为新配色变体）"
             >
-              <Palette size={11.5} /> 换色
+              <Palette size={11} /> 换色
             </button>
           )}
         </div>

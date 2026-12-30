@@ -13,17 +13,20 @@ import {
   Settings,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
-import { getCategoryShortLabel } from '../shared/taxonomy.js';
+import { getCategoryShortLabel, isPixelArtStyleAsset } from '../shared/taxonomy.js';
 import type {
   AppPayload,
   AssetCategory,
   AssetItem,
+  AssetRelation,
   FileRole,
   SpriteConfig,
   VaultBootstrap,
+  VaultHealthSummary,
   VaultSettings,
 } from '../shared/types.js';
 import {
@@ -48,7 +51,9 @@ import { ImportModal } from './components/ImportModal.js';
 import { InlineCardView } from './components/InlineCardView.js';
 import { InspectorPanel } from './components/InspectorPanel.js';
 import { LightboxModal } from './components/LightboxModal.js';
+import { ScaleCompareModal } from './components/ScaleCompareModal.js';
 import { SettingsModal } from './components/SettingsModal.js';
+import { VaultBatchRepairModal } from './components/VaultBatchRepairModal.js';
 
 async function fileToBase64(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
@@ -98,6 +103,7 @@ export const VaultApp: React.FC = () => {
   const [genreFilters, setGenreFilters] = useState<string[]>([]);
   const [sourceFilter, setSourceFilter] = useState('');
   const [favOnly, setFavOnly] = useState(false);
+  const [quickLens, setQuickLens] = useState<'all' | 'pixel_family' | 'related'>('all');
   const [sortBy, setSortBy] = useState<'updated' | 'name' | 'size'>('updated');
   const [groupMode, setGroupMode] = useState<'grid' | 'collection'>('grid');
 
@@ -116,6 +122,9 @@ export const VaultApp: React.FC = () => {
   const [refIds, setRefIds] = useState<string[]>([]);
   const [showImport, setShowImport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showBatchRepair, setShowBatchRepair] = useState(false);
+  const [showCompareModal, setShowCompareModal] = useState(false);
+  const [vaultHealth, setVaultHealth] = useState<VaultHealthSummary | null>(null);
   const [manageColModal, setManageColModal] = useState<{ open: boolean; focus?: string }>({ open: false });
   const [draggingOver, setDraggingOver] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -207,6 +216,24 @@ export const VaultApp: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [colMenu]);
 
+  // Refresh lightweight whole-vault health badge count whenever assets count or timestamps change
+  useEffect(() => {
+    const app = appRef.current;
+    if (!app || !connected || payload?.viewMode === 'card' || !bootstrap) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await callAppTool<{ summary: VaultHealthSummary }>(app, 'app_diagnose_all_assets', {});
+        if (!cancelled && res.summary) setVaultHealth(res.summary);
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, payload?.viewMode, bootstrap?.assets.length]);
+
   const assets = bootstrap?.assets || [];
   const allCollections = bootstrap?.allCollections || [];
 
@@ -244,6 +271,12 @@ export const VaultApp: React.FC = () => {
 
     const list = assets.filter((a) => {
       if (favOnly && !a.favorite) return false;
+      if (quickLens === 'pixel_family' && !isPixelArtStyleAsset(a)) return false;
+      if (quickLens === 'related') {
+        const hasOut = (a.relations?.length || 0) > 0;
+        const hasIn = assets.some((other) => other.relations?.some((r) => r.targetId === a.id));
+        if (!hasOut && !hasIn) return false;
+      }
       if (category !== 'all' && a.category !== category) return false;
       if (collectionFilter) {
         if (collectionFilter === '__uncollected__') {
@@ -297,11 +330,13 @@ export const VaultApp: React.FC = () => {
     genreFilters,
     sourceFilter,
     favOnly,
+    quickLens,
     sortBy,
   ]);
 
   const favCount = useMemo(() => assets.filter((a) => a.favorite).length, [assets]);
   const uncollectedCount = useMemo(() => assets.filter((a) => a.collections.length === 0).length, [assets]);
+  const pixelFamilyCount = useMemo(() => assets.filter((a) => isPixelArtStyleAsset(a)).length, [assets]);
 
   const activeFilterCount =
     (category !== 'all' ? 1 : 0) +
@@ -310,7 +345,8 @@ export const VaultApp: React.FC = () => {
     styleFilters.length +
     genreFilters.length +
     (sourceFilter ? 1 : 0) +
-    (favOnly ? 1 : 0);
+    (favOnly ? 1 : 0) +
+    (quickLens !== 'all' ? 1 : 0);
 
   const hasActiveFilters = Boolean(query) || activeFilterCount > 0;
 
@@ -362,7 +398,7 @@ export const VaultApp: React.FC = () => {
     const app = appRef.current;
     if (!app) return;
     if (!caps.canUpdateContext) {
-      const text = items.map(buildAssetReferenceBlock).join('\n\n');
+      const text = items.map((it) => buildAssetReferenceBlock(it, assets)).join('\n\n');
       const ok = await copyTextReliably(app, text);
       showToast(ok ? `已复制 ${items.length} 项结构化参考说明，直接 Ctrl+V 粘贴发给 AI` : '复制失败');
       return;
@@ -378,7 +414,7 @@ export const VaultApp: React.FC = () => {
     await app.updateModelContext({
       content: items.map((a) => ({
         type: 'text' as const,
-        text: buildAssetReferenceBlock(a),
+        text: buildAssetReferenceBlock(a, assets),
         _meta: {
           'com.google.antigravity/ui': {
             label: `素材: ${a.name}`,
@@ -410,7 +446,14 @@ export const VaultApp: React.FC = () => {
     setBootstrap(nextBootstrap);
     if (nextSelectedId) {
       setSelectedId(nextSelectedId);
-      setLightbox((prev) => (prev ? { assetId: nextSelectedId } : null));
+      setLightbox((prev) =>
+        prev
+          ? {
+              assetId: nextSelectedId,
+              relPath: prev.assetId === nextSelectedId ? prev.relPath : undefined,
+            }
+          : null,
+      );
     }
   };
 
@@ -479,7 +522,10 @@ export const VaultApp: React.FC = () => {
     }
   };
 
-  const handleExportToProject = async (assetId: string, generateGodotTres = false) => {
+  const handleExportToProject = async (
+    assetId: string,
+    options?: { generateGodotTres?: boolean; includeRelated?: boolean },
+  ) => {
     const app = appRef.current;
     if (!app) return;
     try {
@@ -488,14 +534,22 @@ export const VaultApp: React.FC = () => {
         exportedDir?: string;
         copiedFiles?: string[];
         generatedFiles?: string[];
+        exportedRelated?: Array<{ name: string; slug: string }>;
         warnings?: string[];
         isGodotProject?: boolean;
-      }>(app, 'app_export_to_project', { assetId, generateGodotTres });
+      }>(app, 'app_export_to_project', {
+        assetId,
+        generateGodotTres: Boolean(options?.generateGodotTres),
+        includeRelated: Boolean(options?.includeRelated),
+      });
       if (res.cancelled) return;
       const genExtra = res.generatedFiles?.length ? ` + ${res.generatedFiles.join(', ')}` : '';
+      const relExtra = res.exportedRelated?.length
+        ? `（连带导出 ${res.exportedRelated.length} 项配套）`
+        : '';
       const warnExtra = res.warnings?.length ? `（提示：${res.warnings[0]}）` : '';
       showToast(
-        `已导出 ${res.copiedFiles?.length || 0} 个引擎文件${genExtra} 到 ${res.exportedDir}${res.isGodotProject ? ' (Godot)' : ''}${warnExtra}`,
+        `已导出 ${res.copiedFiles?.length || 0} 个引擎文件${genExtra}${relExtra} 到 ${res.exportedDir}${res.isGodotProject ? ' (Godot)' : ''}${warnExtra}`,
       );
     } catch (e) {
       showToast(e instanceof Error ? e.message : '导出失败');
@@ -576,6 +630,7 @@ export const VaultApp: React.FC = () => {
       moveFromCollection?: string;
       moveToCollection?: string;
       clearCollections?: boolean;
+      addRelation?: AssetRelation;
     },
     successMsg: string,
   ) => {
@@ -715,7 +770,7 @@ export const VaultApp: React.FC = () => {
   };
 
   const handleOpenLocal = (
-    mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault' | 'source_project',
+    mode: 'folder' | 'default' | 'blender' | 'vault' | 'source_project',
     assetId?: string,
     relPath?: string,
   ) => {
@@ -785,6 +840,7 @@ export const VaultApp: React.FC = () => {
     setGenreFilters([]);
     setSourceFilter('');
     setFavOnly(false);
+    setQuickLens('all');
   };
 
   if (payload?.viewMode === 'card' && appRef.current) {
@@ -879,6 +935,24 @@ export const VaultApp: React.FC = () => {
 
         <button
           type="button"
+          className={`btn ${vaultHealth && vaultHealth.assetsWithIssues > 0 ? 'header-repair-alert' : ''}`}
+          style={{ padding: compact ? '0 8px' : '0 10px' }}
+          onClick={() => setShowBatchRepair(true)}
+          title={
+            vaultHealth && vaultHealth.assetsWithIssues > 0
+              ? `全库共有 ${vaultHealth.assetsWithIssues} 项素材可一键标准化整理或修复格式，无需逐个点击`
+              : '全库目录结构与格式体检（一键标准化全部素材）'
+          }
+        >
+          <Wrench size={13.5} />
+          {!compact && <span>一键修复</span>}
+          {vaultHealth && vaultHealth.assetsWithIssues > 0 && (
+            <span className="repair-badge">{vaultHealth.assetsWithIssues}</span>
+          )}
+        </button>
+
+        <button
+          type="button"
           className="btn btn-icon"
           onClick={() => void handleScan()}
           title="重新扫描本地素材库文件夹"
@@ -903,6 +977,7 @@ export const VaultApp: React.FC = () => {
           totalAssetsCount={assets.length}
           favCount={favCount}
           favOnly={favOnly}
+          quickLens={quickLens}
           category={category}
           collectionFilter={collectionFilter}
           usageFilters={usageFilters}
@@ -915,6 +990,7 @@ export const VaultApp: React.FC = () => {
           populatedGenreTags={populatedGenreTags}
           populatedSourceTools={populatedSourceTools}
           onSetFavOnly={setFavOnly}
+          onResetQuickLens={() => setQuickLens('all')}
           onSetCategory={setCategory}
           onSetCollectionFilter={setCollectionFilter}
           onToggleUsage={(t) => toggleMulti(setUsageFilters, t)}
@@ -968,6 +1044,24 @@ export const VaultApp: React.FC = () => {
             <div className="gallery-toolbar">
               <div className="active-filter-pills">
                 <span>显示 {filteredAssets.length} 项</span>
+                <div className="quick-lens-row">
+                  <button
+                    type="button"
+                    className={`tag-chip ${quickLens === 'pixel_family' ? 'active' : ''}`}
+                    onClick={() => setQuickLens((l) => (l === 'pixel_family' ? 'all' : 'pixel_family'))}
+                    title="跨分类同时展示 2D 像素图与 3D 像素/体素模型"
+                  >
+                    像素系(2D+3D) <span className="chip-cnt">{pixelFamilyCount}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`tag-chip ${quickLens === 'related' ? 'active' : ''}`}
+                    onClick={() => setQuickLens((l) => (l === 'related' ? 'all' : 'related'))}
+                    title="仅看已建立弹药/特效/音效/同源配套关联的素材"
+                  >
+                    已配关联
+                  </button>
+                </div>
                 {favOnly && (
                   <span className="tag-chip active" onClick={() => setFavOnly(false)}>
                     收藏 <X size={10} />
@@ -1265,12 +1359,14 @@ export const VaultApp: React.FC = () => {
           {pickedRefAssets.length > 0 && !(compact && selectedAsset) && (
             <BatchSelectionDock
               pickedRefAssets={pickedRefAssets}
+              allAssets={assets}
               allCollections={allCollections}
               collectionFilter={collectionFilter}
               canUpdateContext={caps.canUpdateContext}
               onToggleRefId={toggleRefId}
               onClearSelection={() => setRefIds([])}
               onPushReferences={pushReferencesToHost}
+              onOpenCompare={() => setShowCompareModal(true)}
               onBatchCollectionOp={handleBatchCollectionOp}
             />
           )}
@@ -1280,6 +1376,7 @@ export const VaultApp: React.FC = () => {
           <InspectorPanel
             app={appRef.current}
             asset={selectedAsset}
+            allAssets={assets}
             previewBaseUrl={bootstrap?.previewBaseUrl || ''}
             compact={compact}
             caps={caps}
@@ -1290,6 +1387,7 @@ export const VaultApp: React.FC = () => {
             allGenreTags={bootstrap?.allGenreTags || []}
             allSourceTools={bootstrap?.allSourceTools || []}
             onClose={() => setSelectedId('')}
+            onSelectAsset={(id) => setSelectedId(id)}
             onExpandLightbox={(relPath) => setLightbox({ assetId: selectedAsset.id, relPath })}
             onUpdate={handleUpdateAsset}
             onSaveFileSprite={handleSaveFileSprite}
@@ -1300,11 +1398,22 @@ export const VaultApp: React.FC = () => {
             onGenerateBlendPreview={handleGenerateBlendPreview}
             onOpenLocal={(mode, id, rel) => handleOpenLocal(mode, id, rel)}
             onToggleRef={() => toggleRefId(selectedAsset.id)}
-            onAttachSingleRef={async (a) => {
-              const targetList = refIds.includes(a.id)
-                ? pickedRefAssets
+            onAttachSingleRef={async (a, withRelated) => {
+              const baseList = refIds.includes(a.id)
+                ? [...pickedRefAssets]
                 : [a, ...pickedRefAssets.filter((x) => x.id !== a.id)];
-              await pushReferencesToHost(targetList);
+              if (withRelated && a.relations?.length > 0) {
+                const seen = new Set(baseList.map((x) => x.id));
+                for (const rel of a.relations) {
+                  if (seen.has(rel.targetId)) continue;
+                  const target = assets.find((x) => x.id === rel.targetId);
+                  if (target) {
+                    seen.add(target.id);
+                    baseList.push(target);
+                  }
+                }
+              }
+              await pushReferencesToHost(baseList);
             }}
             onAddCustomTag={handleAddCustomTag}
             onBootstrapUpdated={handleBootstrapUpdated}
@@ -1363,6 +1472,34 @@ export const VaultApp: React.FC = () => {
           onClose={() => setShowSettings(false)}
           onSave={handleSaveSettings}
           onOpenVaultFolder={() => handleOpenLocal('vault')}
+        />
+      )}
+
+      {showBatchRepair && appRef.current && (
+        <VaultBatchRepairModal
+          app={appRef.current}
+          initialSummary={vaultHealth}
+          onClose={() => setShowBatchRepair(false)}
+          onSelectAsset={(id) => setSelectedId(id)}
+          onBootstrapUpdated={(nextBoot, nextSummary, idRemap) => {
+            setBootstrap(nextBoot);
+            setVaultHealth(nextSummary);
+            if (idRemap && selectedId && idRemap[selectedId]) {
+              setSelectedId(idRemap[selectedId]);
+            }
+            if (idRemap && refIds.length > 0) {
+              setRefIds((prev) => prev.map((rid) => idRemap[rid] || rid));
+            }
+          }}
+          onToast={showToast}
+        />
+      )}
+
+      {showCompareModal && pickedRefAssets.length >= 2 && appRef.current && (
+        <ScaleCompareModal
+          app={appRef.current}
+          assets={pickedRefAssets.slice(0, 4)}
+          onClose={() => setShowCompareModal(false)}
         />
       )}
 

@@ -9,7 +9,8 @@ import { callAppTool } from '../bridge.js';
 export interface MaterialSlotRecord {
   id: string;
   name: string;
-  material: THREE.MeshStandardMaterial;
+  material: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+  isUnlit: boolean;
   hasTextureMap: boolean;
   origColorHex: string;
   origEmissiveHex: string;
@@ -27,21 +28,41 @@ export function collectMaterialSlots(root: THREE.Object3D): MaterialSlotRecord[]
     const mesh = obj as THREE.Mesh;
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const rawMat of mats) {
-      if (!rawMat || !(rawMat as THREE.MeshStandardMaterial).isMeshStandardMaterial) continue;
-      const mat = rawMat as THREE.MeshStandardMaterial;
-      if (seen.has(mat.uuid)) continue;
-      const cleanName = mat.name?.trim() || mesh.name?.trim() || `材质槽 ${fallbackIdx++}`;
-      seen.set(mat.uuid, {
-        id: mat.uuid,
-        name: cleanName,
-        material: mat,
-        hasTextureMap: Boolean(mat.map),
-        origColorHex: `#${mat.color.getHexString().toUpperCase()}`,
-        origEmissiveHex: `#${mat.emissive.getHexString().toUpperCase()}`,
-        origEmissiveIntensity: Number((mat.emissiveIntensity ?? 1).toFixed(2)),
-        origRoughness: Number((mat.roughness ?? 0.5).toFixed(2)),
-        origMetalness: Number((mat.metalness ?? 0).toFixed(2)),
-      });
+      if (!rawMat) continue;
+      const isStd = Boolean((rawMat as THREE.MeshStandardMaterial).isMeshStandardMaterial);
+      const isBasic = Boolean((rawMat as THREE.MeshBasicMaterial).isMeshBasicMaterial);
+      if (!isStd && !isBasic) continue;
+      if (seen.has(rawMat.uuid)) continue;
+      const cleanName = rawMat.name?.trim() || mesh.name?.trim() || `材质槽 ${fallbackIdx++}`;
+      if (isStd) {
+        const mat = rawMat as THREE.MeshStandardMaterial;
+        seen.set(mat.uuid, {
+          id: mat.uuid,
+          name: cleanName,
+          material: mat,
+          isUnlit: false,
+          hasTextureMap: Boolean(mat.map),
+          origColorHex: `#${mat.color.getHexString().toUpperCase()}`,
+          origEmissiveHex: `#${mat.emissive.getHexString().toUpperCase()}`,
+          origEmissiveIntensity: Number((mat.emissiveIntensity ?? 1).toFixed(2)),
+          origRoughness: Number((mat.roughness ?? 0.5).toFixed(2)),
+          origMetalness: Number((mat.metalness ?? 0).toFixed(2)),
+        });
+      } else {
+        const mat = rawMat as THREE.MeshBasicMaterial;
+        seen.set(mat.uuid, {
+          id: mat.uuid,
+          name: cleanName,
+          material: mat,
+          isUnlit: true,
+          hasTextureMap: Boolean(mat.map),
+          origColorHex: `#${mat.color.getHexString().toUpperCase()}`,
+          origEmissiveHex: '#000000',
+          origEmissiveIntensity: 0,
+          origRoughness: 1,
+          origMetalness: 0,
+        });
+      }
     }
   });
 
@@ -128,6 +149,7 @@ export const Material3DTuner: React.FC<Props> = ({
   const isAnyModified = slots.some((s) => {
     const e = edits[s.id];
     if (!e) return false;
+    if (s.isUnlit) return e.colorHex !== s.origColorHex;
     return (
       e.colorHex !== s.origColorHex ||
       e.emissiveHex !== s.origEmissiveHex ||
@@ -143,10 +165,13 @@ export const Material3DTuner: React.FC<Props> = ({
     setEdits((prev) => ({ ...prev, [activeSlot.id]: next }));
 
     activeSlot.material.color.set(next.colorHex);
-    activeSlot.material.emissive.set(next.emissiveHex);
-    activeSlot.material.emissiveIntensity = next.emissiveIntensity;
-    activeSlot.material.roughness = next.roughness;
-    activeSlot.material.metalness = next.metalness;
+    if (!activeSlot.isUnlit) {
+      const stdMat = activeSlot.material as THREE.MeshStandardMaterial;
+      stdMat.emissive.set(next.emissiveHex);
+      stdMat.emissiveIntensity = next.emissiveIntensity;
+      stdMat.roughness = next.roughness;
+      stdMat.metalness = next.metalness;
+    }
     activeSlot.material.needsUpdate = true;
   };
 
@@ -154,10 +179,13 @@ export const Material3DTuner: React.FC<Props> = ({
     const resetMap: Record<string, SlotEditState> = {};
     for (const s of slots) {
       s.material.color.set(s.origColorHex);
-      s.material.emissive.set(s.origEmissiveHex);
-      s.material.emissiveIntensity = s.origEmissiveIntensity;
-      s.material.roughness = s.origRoughness;
-      s.material.metalness = s.origMetalness;
+      if (!s.isUnlit) {
+        const stdMat = s.material as THREE.MeshStandardMaterial;
+        stdMat.emissive.set(s.origEmissiveHex);
+        stdMat.emissiveIntensity = s.origEmissiveIntensity;
+        stdMat.roughness = s.origRoughness;
+        stdMat.metalness = s.origMetalness;
+      }
       s.material.needsUpdate = true;
       resetMap[s.id] = {
         colorHex: s.origColorHex,
@@ -213,9 +241,10 @@ export const Material3DTuner: React.FC<Props> = ({
     }
     setSaving(true);
     try {
-      const coverRel = asset.files.some((f) => f.relPath.startsWith('gallery/'))
-        ? 'gallery/cover.png'
-        : 'cover.png';
+      const coverRel =
+        asset.isLooseFile || asset.files.some((f) => f.relPath.startsWith('gallery/') || f.relPath.startsWith('main/'))
+          ? 'gallery/cover.png'
+          : 'cover.png';
       const res = await callAppTool<{ asset: AssetItem; bootstrap: VaultBootstrap }>(
         app,
         'app_write_asset_files',
@@ -226,7 +255,7 @@ export const Material3DTuner: React.FC<Props> = ({
         },
       );
       if (res.bootstrap && onBootstrapUpdated) {
-        onBootstrapUpdated(res.bootstrap);
+        onBootstrapUpdated(res.bootstrap, res.asset?.id);
       }
       onToast?.('已将当前 3D 视角拍立得设为素材封面');
     } catch (e) {
@@ -317,7 +346,7 @@ export const Material3DTuner: React.FC<Props> = ({
         },
       );
       if (res.bootstrap && onBootstrapUpdated) {
-        onBootstrapUpdated(res.bootstrap);
+        onBootstrapUpdated(res.bootstrap, res.asset?.id);
       }
       onToast?.('已覆盖保存修改后的 .glb 模型与封面');
     } catch (e) {
@@ -362,7 +391,7 @@ export const Material3DTuner: React.FC<Props> = ({
       </div>
 
       {slots.length === 0 ? (
-        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>当前模型未检测到可调 PBR 材质槽。</div>
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>当前模型未检测到可调材质槽。</div>
       ) : (
         <>
           {/* Material Slot Selector */}
@@ -406,66 +435,74 @@ export const Material3DTuner: React.FC<Props> = ({
                     <code style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{curEdit.colorHex}</code>
                   </label>
 
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, cursor: 'pointer' }}>
-                    <span>自发光</span>
-                    <input
-                      type="color"
-                      value={curEdit.emissiveHex.toLowerCase()}
-                      onChange={(e) => {
-                        const hex = e.target.value.toUpperCase();
-                        updateActiveSlot({
-                          emissiveHex: hex,
-                          emissiveIntensity:
-                            curEdit.emissiveIntensity === 0 && hex !== '#000000' ? 1.2 : curEdit.emissiveIntensity,
-                        });
-                      }}
-                      style={{ width: 24, height: 20, border: 'none', background: 'transparent', cursor: 'pointer' }}
-                    />
-                  </label>
+                  {!activeSlot.isUnlit && (
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, cursor: 'pointer' }}>
+                      <span>自发光</span>
+                      <input
+                        type="color"
+                        value={curEdit.emissiveHex.toLowerCase()}
+                        onChange={(e) => {
+                          const hex = e.target.value.toUpperCase();
+                          updateActiveSlot({
+                            emissiveHex: hex,
+                            emissiveIntensity:
+                              curEdit.emissiveIntensity === 0 && hex !== '#000000' ? 1.2 : curEdit.emissiveIntensity,
+                          });
+                        }}
+                        style={{ width: 24, height: 20, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                      />
+                    </label>
+                  )}
                 </div>
 
-                {activeSlot.hasTextureMap && (
+                {activeSlot.isUnlit ? (
+                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                    无光照材质 (Unlit){activeSlot.hasTextureMap ? ' · 按乘色染色生效' : ' · 仅调整基础色'}
+                  </span>
+                ) : activeSlot.hasTextureMap ? (
                   <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
                     含烘焙贴图 · 基础色按乘色染色 (Multiply Tint) 生效
                   </span>
-                )}
+                ) : null}
               </div>
 
-              <div className="recolor-sliders-grid">
-                <label className="recolor-slider-item">
-                  <span>发光强度 {curEdit.emissiveIntensity.toFixed(1)}×</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={5}
-                    step={0.1}
-                    value={curEdit.emissiveIntensity}
-                    onChange={(e) => updateActiveSlot({ emissiveIntensity: Number(e.target.value) })}
-                  />
-                </label>
-                <label className="recolor-slider-item">
-                  <span>粗糙度 {curEdit.roughness.toFixed(2)}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={curEdit.roughness}
-                    onChange={(e) => updateActiveSlot({ roughness: Number(e.target.value) })}
-                  />
-                </label>
-                <label className="recolor-slider-item">
-                  <span>金属度 {curEdit.metalness.toFixed(2)}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={curEdit.metalness}
-                    onChange={(e) => updateActiveSlot({ metalness: Number(e.target.value) })}
-                  />
-                </label>
-              </div>
+              {!activeSlot.isUnlit && (
+                <div className="recolor-sliders-grid">
+                  <label className="recolor-slider-item">
+                    <span>发光强度 {curEdit.emissiveIntensity.toFixed(1)}×</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={5}
+                      step={0.1}
+                      value={curEdit.emissiveIntensity}
+                      onChange={(e) => updateActiveSlot({ emissiveIntensity: Number(e.target.value) })}
+                    />
+                  </label>
+                  <label className="recolor-slider-item">
+                    <span>粗糙度 {curEdit.roughness.toFixed(2)}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={curEdit.roughness}
+                      onChange={(e) => updateActiveSlot({ roughness: Number(e.target.value) })}
+                    />
+                  </label>
+                  <label className="recolor-slider-item">
+                    <span>金属度 {curEdit.metalness.toFixed(2)}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={curEdit.metalness}
+                      onChange={(e) => updateActiveSlot({ metalness: Number(e.target.value) })}
+                    />
+                  </label>
+                </div>
+              )}
             </div>
           )}
 

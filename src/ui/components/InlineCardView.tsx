@@ -21,7 +21,9 @@ const InlineAssetThumb: React.FC<{
   previewBaseUrl: string;
 }> = ({ app, asset, previewBaseUrl }) => {
   const [src, setSrc] = useState<string>(() =>
-    asset.previewFile && previewBaseUrl ? buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile) : '',
+    asset.previewFile && previewBaseUrl
+      ? buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile, asset.updatedAt)
+      : '',
   );
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -57,11 +59,11 @@ const InlineAssetThumb: React.FC<{
 
   useEffect(() => {
     if (asset.previewFile && previewBaseUrl) {
-      setSrc(buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile));
+      setSrc(buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile, asset.updatedAt));
     } else if (asset.previewFile && isImg) {
       void loadFallback();
     }
-  }, [asset.id, asset.previewFile, previewBaseUrl]);
+  }, [asset.id, asset.previewFile, asset.updatedAt, previewBaseUrl]);
 
   useEffect(() => {
     if (!shouldCropFirstFrame || !src || !spriteCfg) return;

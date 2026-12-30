@@ -13,7 +13,7 @@ import type {
   FormatIssueCode,
   SpriteConfig,
 } from '../shared/types.js';
-import { sanitizeCleanExportSlug } from './classifier.js';
+import { parseSpecBaseSize, sanitizeCleanExportSlug } from './classifier.js';
 
 const PRESERVED_TOP_DIRS = new Set([
   'main',
@@ -305,14 +305,32 @@ function removeEmptySubdirs(rootDir: string): void {
   walk(rootDir);
 }
 
-function inferSuggestedStripCols(file: AssetFileInfo, siblings: AssetFileInfo[]): number {
+const STRIP_NAME_HINT_RE =
+  /(sheet|strip|frames|spritesheet|spin|impact|fire|recoil|reload|walk|run|attack|idle|slash|burst|swing|jab|thrust|morph|transform|序列|\d{1,2}f(?:[_.-]|$))/i;
+
+function inferSuggestedStripCols(
+  file: AssetFileInfo,
+  siblings: AssetFileInfo[],
+  baseDims?: { width: number; height: number } | null,
+): number | null {
   const explicitMatch = /(?:^|[_-])(\d{1,2})f(?:[_.-]|$)/i.exec(file.name);
   if (explicitMatch) {
     return Math.max(2, Math.min(64, parseInt(explicitMatch[1], 10)));
   }
   const w = file.width || 0;
   const h = file.height || 0;
-  if (w <= 0 || h <= 0) return 4;
+  if (w <= 0 || h <= 0) return null;
+
+  // If image dimensions equal spec.baseSize, it is a static single-frame weapon/item sprite (e.g. 112x44 long spear-rifle)
+  if (baseDims && w === baseDims.width && h === baseDims.height) {
+    return null;
+  }
+
+  // Prefer exact integer multiples of spec.baseSize.width
+  if (baseDims && w >= baseDims.width * 2 && w % baseDims.width === 0) {
+    const ratio = w / baseDims.width;
+    if (ratio >= 2 && ratio <= 64) return ratio;
+  }
 
   // Check if there is a static base sprite sibling whose width divides w cleanly
   const staticSiblings = siblings.filter(
@@ -322,20 +340,27 @@ function inferSuggestedStripCols(file: AssetFileInfo, siblings: AssetFileInfo[])
       s.kind === 'image' &&
       s.width &&
       s.height &&
-      s.width / s.height < 2.5 &&
       s.width >= 8 &&
       w >= s.width * 2 &&
       w % s.width === 0,
   );
   if (staticSiblings.length > 0) {
     const ratio = w / staticSiblings[0].width!;
-    if (ratio >= 2 && ratio <= 32) return ratio;
+    if (ratio >= 2 && ratio <= 64) return ratio;
   }
 
+  // Exact square-frame strip (e.g. 384x64 -> 6 frames of 64x64)
   if (w % h === 0 && w / h >= 2 && w / h <= 32) {
     return w / h;
   }
-  return Math.max(2, Math.min(32, Math.round(w / h)));
+
+  // Only fall back to approximate aspect division when filename strongly indicates an animated strip
+  if (STRIP_NAME_HINT_RE.test(file.name) && w / h >= 3.5) {
+    const approx = Math.max(2, Math.min(32, Math.round(w / h)));
+    if (w % approx === 0) return approx;
+  }
+
+  return null;
 }
 
 /**
@@ -412,7 +437,32 @@ export function diagnoseAssetFormat(item: AssetItem, rawMeta: AssetMetaDisk): As
     });
   }
 
-  // Check unconfigured wide deliverable pixel sprite sheets
+  // Check static long-aspect base sprites falsely configured as multi-column strips (e.g. 112x44 sliced into 3x1 = 37.33px!)
+  const baseDims = parseSpecBaseSize(item.spec?.baseSize);
+  if (item.category !== 'model3d') {
+    for (const f of item.files) {
+      if (f.role !== 'deliverable' || f.kind !== 'image' || !f.width || !f.height) continue;
+      const cfg = item.spriteMap?.[f.relPath];
+      if (!cfg?.enabled || cfg.cols <= 1) continue;
+      const explicitFrames = /(?:^|[_-])(\d{1,2})f(?:[_.-]|$)/i.test(f.name);
+      if (explicitFrames) continue;
+
+      const isBaseSizeMatch = Boolean(baseDims && f.width === baseDims.width && f.height === baseDims.height);
+      const nonDivisibleCols = f.width % cfg.cols !== 0;
+      if (isBaseSizeMatch || (nonDivisibleCols && f.width / f.height < 3.5)) {
+        issues.push({
+          code: 'misconfigured_static_base_sprite',
+          severity: 'warning',
+          title: `静态原图「${f.name}」被误切片为 ${cfg.cols}×${cfg.rows}`,
+          detail: `该图尺寸为 ${f.width}×${f.height}px${isBaseSizeMatch ? `（与基准尺寸 ${item.spec.baseSize} 一致）` : `（无法被 ${cfg.cols} 列整除）`}，应恢复为完整静态图而非多帧切片。`,
+          autoFixable: true,
+          targetRelPath: f.relPath,
+        });
+      }
+    }
+  }
+
+  // Check unconfigured wide deliverable pixel sprite sheets (strictly avoiding false positives on long static weapons!)
   if (item.category !== 'model3d') {
     const unconfiguredStrips = item.files.filter(
       (f) =>
@@ -426,7 +476,13 @@ export function diagnoseAssetFormat(item: AssetItem, rawMeta: AssetMetaDisk): As
         !item.spriteMap?.[f.relPath]?.enabled,
     );
     for (const sf of unconfiguredStrips) {
-      const cols = inferSuggestedStripCols(sf, item.files);
+      // Skip static sprites that match spec.baseSize or lack both clean frame division and strip naming hints
+      if (baseDims && sf.width === baseDims.width && sf.height === baseDims.height) continue;
+      const cols = inferSuggestedStripCols(sf, item.files, baseDims);
+      if (!cols || cols < 2) continue;
+      if (!STRIP_NAME_HINT_RE.test(sf.name) && sf.width! / sf.height! < 3.5 && (!baseDims || sf.width! % baseDims.width !== 0)) {
+        continue;
+      }
       issues.push({
         code: 'unconfigured_pixel_strip',
         severity: 'warning',
@@ -638,6 +694,29 @@ export function executeNormalizeAndRepairOnDisk(params: {
       nextMeta.spriteMap = Object.keys(spriteMap).length > 0 ? spriteMap : undefined;
       nextMeta.fileRoles = fileRoles;
       repairedCodes.push('misconfigured_preview_sprite');
+    }
+  }
+
+  // 4b. Repair static long-aspect base sprites falsely sliced into N columns (e.g. 112x44 sliced 3x1)
+  if (targetCodes.has('misconfigured_static_base_sprite')) {
+    const staticIssues = report.issues.filter(
+      (i) => i.code === 'misconfigured_static_base_sprite' && i.targetRelPath,
+    );
+    if (staticIssues.length > 0) {
+      const spriteMap = { ...(nextMeta.spriteMap || {}) };
+      for (const si of staticIssues) {
+        const rel = moveMap.get(si.targetRelPath!) || si.targetRelPath!;
+        spriteMap[rel] = {
+          ...(spriteMap[rel] || {}),
+          enabled: false,
+          cols: 1,
+          rows: 1,
+          frameCount: 1,
+          pixelated: true,
+        };
+      }
+      nextMeta.spriteMap = spriteMap;
+      repairedCodes.push('misconfigured_static_base_sprite');
     }
   }
 

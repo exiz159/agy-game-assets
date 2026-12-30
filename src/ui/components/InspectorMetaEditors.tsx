@@ -28,7 +28,7 @@ interface Props {
   onUpdate: (id: string, patch: Record<string, unknown>) => Promise<void>;
   onSyncFromSource: (assetId: string) => Promise<void>;
   onOpenLocal: (
-    mode: 'folder' | 'default' | 'blender' | 'godot' | 'source_project',
+    mode: 'folder' | 'default' | 'blender' | 'source_project',
     assetId: string,
     relPath?: string,
   ) => void;

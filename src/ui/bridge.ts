@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import type { AssetFileInfo, AssetItem } from '../shared/types.js';
-import { getCategoryLabel } from '../shared/taxonomy.js';
+import { getCategoryLabel, RELATION_ROLE_LABELS } from '../shared/taxonomy.js';
 
 export interface HostCaps {
   canUpdateContext: boolean;
@@ -14,7 +14,7 @@ export interface HostCaps {
 }
 
 export function createVaultApp() {
-  return new App({ name: '游戏素材库', version: '2.0.0' }, {});
+  return new App({ name: '游戏素材库', version: '2.1.0' }, {});
 }
 
 export function syncHostTheme(app: App, override: 'auto' | 'dark' | 'light' = 'auto') {
@@ -72,7 +72,7 @@ export function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return buf;
 }
 
-export function buildAssetReferenceBlock(asset: AssetItem): string {
+export function buildAssetReferenceBlock(asset: AssetItem, allAssets?: AssetItem[]): string {
   const mainFull = asset.primaryFile
     ? `${asset.folderPath}${asset.folderPath.endsWith('\\') ? '' : '\\'}${asset.primaryFile.replace(/\//g, '\\')}`
     : asset.folderPath;
@@ -110,6 +110,18 @@ export function buildAssetReferenceBlock(asset: AssetItem): string {
     );
   }
   if (asset.palette.length > 0) lines.push(`- 色板：${asset.palette.join(', ')}`);
+  if (asset.relations && asset.relations.length > 0) {
+    const byId = new Map((allAssets || []).map((x) => [x.id, x]));
+    const relStrs = asset.relations.map((r) => {
+      const target = byId.get(r.targetId);
+      const roleLabel = RELATION_ROLE_LABELS[r.role] || r.role;
+      const targetLabel = target
+        ? `${target.name} (${target.slug || target.id}) → ${target.folderPath}`
+        : r.targetId;
+      return `[${roleLabel}] ${targetLabel}${r.note ? `（${r.note}）` : ''}`;
+    });
+    lines.push(`- 配套关联素材：\n  ${relStrs.join('\n  ')}`);
+  }
   if (asset.notes.trim()) lines.push(`- 制作说明：\n${asset.notes.trim()}`);
   if (asset.comfyPrompt.trim()) lines.push(`- ComfyUI 参数：\n${asset.comfyPrompt.trim()}`);
   if (asset.files.length > 0) {
@@ -127,13 +139,20 @@ export function buildAssetReferenceBlock(asset: AssetItem): string {
   return lines.join('\n');
 }
 
-export function buildPreviewHttpUrl(baseUrl: string, assetId: string, relPath: string): string {
+export function buildPreviewHttpUrl(
+  baseUrl: string,
+  assetId: string,
+  relPath: string,
+  cacheBuster?: string,
+): string {
   if (!baseUrl || !relPath) return '';
   const encRel = relPath
     .split('/')
-    .map((s) => encodeURIComponent(s))
+    .map((seg) => encodeURIComponent(seg))
     .join('/');
-  return `${baseUrl}/files/${encodeURIComponent(assetId)}/${encRel}`;
+  const base = `${baseUrl}/files/${encodeURIComponent(assetId)}/${encRel}`;
+  if (!cacheBuster) return base;
+  return `${base}?v=${encodeURIComponent(cacheBuster)}`;
 }
 
 export function formatBytes(bytes: number): string {

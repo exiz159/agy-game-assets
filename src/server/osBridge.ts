@@ -43,7 +43,7 @@ export async function runHeadlessBlenderGlbExport(params: {
 }
 
 export function launchLocalTarget(params: {
-  mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault' | 'source_project';
+  mode: 'folder' | 'default' | 'blender' | 'vault' | 'source_project';
   vaultDir: string;
   settings: VaultSettings;
   item?: AssetItem;
@@ -81,15 +81,6 @@ export function launchLocalTarget(params: {
     return { ok: true, targetPath };
   }
 
-  if (params.mode === 'godot') {
-    const exe = params.settings.godotPath;
-    if (!exe || !fs.existsSync(exe)) throw new Error(`未找到 Godot: ${exe || '未配置'}`);
-    const isDir = fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory();
-    const args = isDir ? ['--path', targetPath, '--editor'] : [targetPath];
-    spawn(exe, args, { detached: true, stdio: 'ignore' }).unref();
-    return { ok: true, targetPath };
-  }
-
   spawn('cmd.exe', ['/c', 'start', '""', targetPath], {
     detached: true,
     stdio: 'ignore',
@@ -98,26 +89,62 @@ export function launchLocalTarget(params: {
   return { ok: true, targetPath };
 }
 
-export async function openNativeFileDialog(kind: 'files' | 'folder', title?: string): Promise<string[]> {
-  const folderDesc = (title || '选择要导入游戏素材库的文件夹').replace(/"/g, '');
-  const fileTitle = (title || '选择要导入游戏素材库的文件').replace(/"/g, '');
-  const script =
+export async function openNativeFileDialog(
+  kind: 'files' | 'folder',
+  title?: string,
+  initialDir?: string,
+): Promise<string[]> {
+  const defaultTitle = kind === 'folder' ? '选择要导入游戏素材库的文件夹' : '选择要导入游戏素材库的文件';
+  const titleB64 = Buffer.from((title || defaultTitle).trim(), 'utf8').toString('base64');
+  const validInitDir = initialDir && fs.existsSync(initialDir) ? initialDir : '';
+  const initDirB64 = validInitDir ? Buffer.from(validInitDir, 'utf8').toString('base64') : '';
+
+  const ownerSetup = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    '[System.Windows.Forms.Application]::EnableVisualStyles()',
+    `$titleTxt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${titleB64}'))`,
+    initDirB64
+      ? `$initDir = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${initDirB64}'))`
+      : '$initDir = ""',
+    '$owner = New-Object System.Windows.Forms.Form',
+    '$owner.TopMost = $true',
+    '$owner.ShowInTaskbar = $false',
+    '$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow',
+    '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+    '$owner.Opacity = 0',
+    '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+    '$owner.Show()',
+    '$owner.Activate()',
+  ];
+
+  const dialogBody =
     kind === 'folder'
       ? [
-          'Add-Type -AssemblyName System.Windows.Forms',
           '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
-          `$dlg.Description = "${folderDesc}"`,
+          '$dlg.Description = $titleTxt',
           '$dlg.UseDescriptionForTitle = $true',
-          'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
-        ].join('; ')
+          'if ($initDir -and (Test-Path $initDir)) { $dlg.SelectedPath = $initDir }',
+          'try {',
+          '  if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {',
+          '    Write-Output ([System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($dlg.SelectedPath)))',
+          '  }',
+          '} finally { $owner.Close(); $owner.Dispose() }',
+        ]
       : [
-          'Add-Type -AssemblyName System.Windows.Forms',
           '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
-          `$dlg.Title = "${fileTitle}"`,
+          '$dlg.Title = $titleTxt',
           '$dlg.Multiselect = $true',
-          '$dlg.Filter = "所有文件 (*.*)|*.*"',
-          'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileNames | ForEach-Object { Write-Output $_ } }',
-        ].join('; ');
+          '$dlg.Filter = "All Files (*.*)|*.*"',
+          'if ($initDir -and (Test-Path $initDir)) { $dlg.InitialDirectory = $initDir }',
+          'try {',
+          '  if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {',
+          '    $dlg.FileNames | ForEach-Object { Write-Output ([System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($_))) }',
+          '  }',
+          '} finally { $owner.Close(); $owner.Dispose() }',
+        ];
+
+  const script = [...ownerSetup, ...dialogBody].join('; ');
 
   return await new Promise<string[]>((resolve) => {
     const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
@@ -131,6 +158,14 @@ export async function openNativeFileDialog(kind: 'files' | 'folder', title?: str
       const lines = stdout
         .split(/\r?\n/)
         .map((s) => s.trim())
+        .filter(Boolean)
+        .map((b64) => {
+          try {
+            return Buffer.from(b64, 'base64').toString('utf8').trim();
+          } catch {
+            return '';
+          }
+        })
         .filter(Boolean);
       resolve(lines);
     });

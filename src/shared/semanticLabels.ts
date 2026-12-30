@@ -68,7 +68,7 @@ export function translateClipName(rawName: string): string {
 
   const lower = clean.toLowerCase().replace(/[^a-z0-9]+/g, '');
   if (CLIP_EXACT_MAP[lower]) {
-    return `${CLIP_EXACT_MAP[lower]} (${clean})`;
+    return CLIP_EXACT_MAP[lower];
   }
 
   const tokens = clean
@@ -79,7 +79,7 @@ export function translateClipName(rawName: string): string {
 
   for (const tok of tokens) {
     if (CLIP_EXACT_MAP[tok]) {
-      return `${CLIP_EXACT_MAP[tok]} (${clean})`;
+      return CLIP_EXACT_MAP[tok];
     }
   }
   return clean;
@@ -142,21 +142,21 @@ export function translateMorphName(rawMorphName: string): string {
 }
 
 const TOKEN_ZH_RULES: Array<[RegExp, string]> = [
-  [/(showcase_3d|ammo_showcase|vfx_showcase|diorama_showcase)/i, '同台总览模型'],
+  [/(showcase_3d|ammo_showcase|vfx_showcase|diorama_showcase)/i, '同台总览'],
   [/(diorama_hero|diorama)/i, '沙盘总览图'],
   [/(godot_realtime|realtime_showcase)/i, '引擎实机图'],
   [/(concept_vs_3d|pixel_vs_3d|compare)/i, '对比验收图'],
   [/(showcase_sheet|contact_sheet)/i, '总览质检板'],
-  [/(anim_heartbeat_strip|heartbeat_strip)/i, '心跳动作帧条'],
-  [/(anim_fire_strip|fire_strip)/i, '开火动作帧条'],
-  [/(anim_reload_strip|reload_strip)/i, '换弹动作帧条'],
-  [/(anim_recoil_strip|recoil_strip)/i, '后坐力动作帧条'],
+  [/(anim_heartbeat_strip|heartbeat_strip)/i, '心跳帧条'],
+  [/(anim_fire_strip|fire_strip)/i, '开火帧条'],
+  [/(anim_reload_strip|reload_strip)/i, '换弹帧条'],
+  [/(anim_recoil_strip|recoil_strip)/i, '后坐力帧条'],
   [/(hero_front_3q|hero_3q|^01_hero|^02_hero)/i, '主视角渲染'],
   [/(closeup|^03_|^04_|^05_)/i, '细节特写图'],
   [/(flying_bullet|pulse_bolt|projectile|bolt_3d)/i, '飞行弹体'],
   [/(sniper_round|energy_cartridge|cartridge|round_3d|ammo_round)/i, '实弹/弹药'],
   [/(spent_casing|casing_3d|shell_3d|ejected_shell)/i, '抛壳弹壳'],
-  [/(impact_burst|plasma_impact|hit_burst|impact_vfx)/i, '命中爆裂特效'],
+  [/(impact_burst|plasma_impact|hit_burst|impact_vfx)/i, '命中爆裂'],
   [/(_albedo|_basecolor|_diffuse)/i, '基础色贴图'],
   [/(_normal|_nrm)/i, '法线贴图'],
   [/(_roughness)/i, '粗糙度贴图'],
@@ -255,11 +255,8 @@ export function getSemanticFileLabel(
 
   for (const [re, zh] of TOKEN_ZH_RULES) {
     if (re.test(stripped) || re.test(baseNoExt)) {
-      if (file.kind === 'model3d' && !zh.endsWith('模型')) {
-        return `${zh}模型`;
-      }
       if (file.role === 'deliverable' && file.kind === 'image' && /(sheet|strip|\d+x\d+|\d+f)/i.test(baseNoExt)) {
-        if (!zh.includes('序列') && !zh.includes('图')) return `${zh}序列帧`;
+        if (!zh.includes('序列') && !zh.includes('图')) return zh;
       }
       return zh;
     }

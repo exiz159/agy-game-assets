@@ -122,6 +122,7 @@ try {
     'get_asset_detail',
     'save_asset',
     'update_asset',
+    'rollback_asset',
     'manage_collection',
     'export_to_project',
     'scan_vault',
@@ -246,6 +247,26 @@ try {
   const authResp = await httpGetRaw(`${previewBaseUrl}/files/${encodeURIComponent(created.id)}/main/silver_rifle_64x32.png`);
   if (authResp.statusCode !== 200) {
     throw new Error(`Expected 200 for token-authenticated preview file request, got ${authResp.statusCode}`);
+  }
+
+  // Verify HTML HTTP preview bridge injects WebGL preserveDrawingBuffer, VaultControls, capture-cover & wheel bridge!
+  const htmlBridgeResp = await httpGetRaw(
+    `${previewBaseUrl}/files/${encodeURIComponent(created.id)}/gun_preview.html?vault_preview=1`,
+  );
+  if (
+    htmlBridgeResp.statusCode !== 200 ||
+    !htmlBridgeResp.body.includes('data-vault-head-bridge="1"') ||
+    !htmlBridgeResp.body.includes('preserveDrawingBuffer') ||
+    !htmlBridgeResp.body.includes('window.VaultControls') ||
+    !htmlBridgeResp.body.includes('vault:capture-cover') ||
+    !htmlBridgeResp.body.includes('vault:iframe-wheel')
+  ) {
+    throw new Error(`HTML HTTP preview bridge missing expected hooks: status=${htmlBridgeResp.statusCode}`);
+  }
+
+  // Verify removed dead setting godotPath is not exposed
+  if ('godotPath' in (bootstrap.settings || {})) {
+    throw new Error('Dead setting godotPath should have been removed from VaultSettings');
   }
 
   // Verify PNG metadata cache persisted to dataDir
@@ -503,6 +524,26 @@ try {
     throw new Error('Expected main/legacy_sniper_3d.glb on disk after normalization');
   }
 
+  // Verify One-Click Whole-Vault Batch Diagnose & Batch Repair (`app_diagnose_all_assets` + `app_batch_repair_assets`)
+  const legacyDir2 = path.join(tempVaultDir, '旧版像素特效_2（批量测试）');
+  fs.mkdirSync(legacyDir2, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir2, 'slash_fx_6f.png'), makeMinimalPng(384, 64));
+  fs.writeFileSync(path.join(legacyDir2, 'build_fx.py'), 'print(1)\n', 'utf8');
+  await rpc('tools/call', { name: 'scan_vault', arguments: {} });
+
+  const allDiag = await rpc('tools/call', { name: 'app_diagnose_all_assets', arguments: {} });
+  if ((allDiag.structuredContent?.summary?.assetsWithIssues || 0) < 1) {
+    throw new Error(`Expected app_diagnose_all_assets to detect messy legacyDir2, got: ${JSON.stringify(allDiag.structuredContent)}`);
+  }
+
+  const batchRep = await rpc('tools/call', {
+    name: 'app_batch_repair_assets',
+    arguments: { normalizeLayout: true, renameFolderToSlug: true, fixFormatIssues: true },
+  });
+  if ((batchRep.structuredContent?.processedAssets || 0) < 1) {
+    throw new Error(`Expected app_batch_repair_assets to process legacyDir2, got: ${JSON.stringify(batchRep.structuredContent)}`);
+  }
+
   // 6. Verify Recolor Variant Saving (`app_save_variant_asset`)!
   const variantRes = await rpc('tools/call', {
     name: 'app_save_variant_asset',
@@ -533,6 +574,121 @@ try {
     throw new Error(`Variant asset creation failed to preserve spriteMap: ${JSON.stringify(variantAsset)}`);
   }
 
+  // 7. Verify v2.1 Automatic Pre-Write Snapshots (`_versions/`) & Safe One-Click Rollback (`rollback_asset`)!
+  const versionsBefore = await rpc('tools/call', {
+    name: 'rollback_asset',
+    arguments: { action: 'list', asset_id: 'silver_pulse_rifle' },
+  });
+  const snapList = versionsBefore.structuredContent?.versions || [];
+  if (snapList.length < 1) {
+    throw new Error(`Expected automatic pre-write snapshot in _versions/ after update_asset, got: ${JSON.stringify(snapList)}`);
+  }
+  // Ensure `_versions/` NEVER leaks into asset.files or Godot export!
+  const detailCheck = await rpc('tools/call', {
+    name: 'get_asset_detail',
+    arguments: { asset_id: 'silver_pulse_rifle' },
+  });
+  if ((detailCheck.structuredContent?.asset?.files || []).some((f) => f.relPath.includes('_versions'))) {
+    throw new Error('_versions snapshot directory leaked into asset.files!');
+  }
+  const targetSnapId = snapList[snapList.length - 1].id;
+  const rollbackRes = await rpc('tools/call', {
+    name: 'rollback_asset',
+    arguments: { action: 'restore', asset_id: 'silver_pulse_rifle', version_id: targetSnapId },
+  });
+  if (!rollbackRes.structuredContent?.safetyBackup?.id) {
+    throw new Error('rollback_asset should create a safetyBackup snapshot before restoring');
+  }
+  const restoredShader = fs.readFileSync(
+    path.join(tempVaultDir, 'silver_pulse_rifle', 'engine', 'gun_glow.gdshader'),
+    'utf8',
+  );
+  if (restoredShader.includes('glow = 2.0')) {
+    throw new Error(`Expected shader content to roll back to pre-sync state, got:\n${restoredShader}`);
+  }
+
+  // 8. Verify v2.1 Companion Asset Relations (`relations`), Batch Binding & Linked Export (`include_related: true`)!
+  const ammoPng = path.join(tempSrcDir, 'em_127mm_bolt_16x8.png');
+  fs.writeFileSync(ammoPng, makeMinimalPng(16, 8));
+  const savedAmmo = await rpc('tools/call', {
+    name: 'save_asset',
+    arguments: {
+      paths: [ammoPng],
+      name: '12.7mm 电磁穿甲弹',
+      slug: 'em_127mm_ammo',
+      category: 'pixel',
+    },
+  });
+  const ammoAsset = savedAmmo.structuredContent?.asset;
+
+  // Batch-bind 1 ammo asset to multiple weapons at once
+  await rpc('tools/call', {
+    name: 'app_batch_update_assets',
+    arguments: {
+      ids: ['silver_pulse_rifle', 'silver_pulse_rifle_crimson'],
+      addRelation: { targetId: ammoAsset.id, role: 'ammo_projectile', note: '标准配发穿甲弹' },
+    },
+  });
+  const expWithRel = await rpc('tools/call', {
+    name: 'export_to_project',
+    arguments: {
+      asset_id: 'silver_pulse_rifle',
+      target_dir: tempExportDir,
+      include_related: true,
+    },
+  });
+  if (
+    !expWithRel.structuredContent?.exportedRelated?.some((r) => r.slug === 'em_127mm_ammo') ||
+    !fs.existsSync(path.join(tempExportDir, 'assets', 'em_127mm_ammo', 'em_127mm_bolt_16x8.png'))
+  ) {
+    throw new Error(`include_related export failed to export linked ammo: ${JSON.stringify(expWithRel.structuredContent)}`);
+  }
+
+  // 9. Verify v2.1 Long Static Weapon (`112x44`, ratio 2.55) is NOT mis-detected as 3x1 strip,
+  //    AND previously mis-sliced 112x44 static images are diagnosed & auto-repaired cleanly!
+  const longGunDir = path.join(tempVaultDir, 'em_long_spear_test');
+  fs.mkdirSync(path.join(longGunDir, 'main'), { recursive: true });
+  fs.writeFileSync(path.join(longGunDir, 'main', 'spear_firearm_112x44.png'), makeMinimalPng(112, 44));
+  fs.writeFileSync(path.join(longGunDir, 'main', 'spear_melee_112x44.png'), makeMinimalPng(112, 44));
+  fs.writeFileSync(path.join(longGunDir, 'main', 'spear_fire_672x44.png'), makeMinimalPng(672, 44));
+  fs.writeFileSync(
+    path.join(longGunDir, 'asset.json'),
+    JSON.stringify(
+      {
+        name: '电磁变形长矛步枪（静态误切测试）',
+        slug: 'em_long_spear_test',
+        category: 'pixel',
+        spec: { baseSize: '112x44' },
+        spriteMap: {
+          'main/spear_firearm_112x44.png': { enabled: true, cols: 3, rows: 1, fps: 12, pixelated: true },
+          'main/spear_fire_672x44.png': { enabled: true, cols: 6, rows: 1, fps: 12, pixelated: true },
+        },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  await rpc('tools/call', { name: 'scan_vault', arguments: {} });
+  const spearDiag = await rpc('tools/call', {
+    name: 'app_diagnose_asset',
+    arguments: { id: 'em_long_spear_test' },
+  });
+  const spearIssues = spearDiag.structuredContent?.report?.issues || [];
+  if (!spearIssues.some((i) => i.code === 'misconfigured_static_base_sprite' && i.targetRelPath === 'main/spear_firearm_112x44.png')) {
+    throw new Error(`Expected misconfigured_static_base_sprite for 112x44 static firearm, got: ${JSON.stringify(spearIssues)}`);
+  }
+  if (spearIssues.some((i) => i.code === 'unconfigured_pixel_strip' && i.targetRelPath === 'main/spear_melee_112x44.png')) {
+    throw new Error(`Regression: 112x44 static melee image falsely flagged as unconfigured_pixel_strip: ${JSON.stringify(spearIssues)}`);
+  }
+  const spearRep = await rpc('tools/call', {
+    name: 'app_repair_asset',
+    arguments: { id: 'em_long_spear_test' },
+  });
+  if (spearRep.structuredContent?.asset?.spriteMap?.['main/spear_firearm_112x44.png']?.enabled !== false) {
+    throw new Error('Expected misconfigured_static_base_sprite repair to disable slicing on 112x44 static firearm');
+  }
+
   console.log(
     JSON.stringify(
       {
@@ -541,7 +697,7 @@ try {
         toolCount: tools.tools.length,
         appHtmlKB: Number((appHtml.length / 1024).toFixed(1)),
         cardHtmlKB: Number((cardHtml.length / 1024).toFixed(1)),
-        verifiedV13: {
+        verifiedV21: {
           tokenProtectedPreviewHttp: true,
           pngMetaCachePersisted: true,
           cardPayloadOmitsFullBootstrap: true,
@@ -552,6 +708,9 @@ try {
           live2dGodotWarnings: expL2dGodot.structuredContent.warnings.length,
           updateAssetAndSourceSyncOk: true,
           multiTokenAndFuzzyTagSearchOk: true,
+          autoSnapshotAndRollbackOk: true,
+          companionRelationsAndLinkedExportOk: true,
+          staticLongWeaponProtectionAndRepairOk: true,
         },
         stderr: stderr.trim(),
       },

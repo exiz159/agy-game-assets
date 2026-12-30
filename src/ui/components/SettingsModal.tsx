@@ -12,14 +12,13 @@ interface Props {
 export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSave, onOpenVaultFolder }) => {
   const [vaultDir, setVaultDir] = useState(settings.vaultDir);
   const [blenderPath, setBlenderPath] = useState(settings.blenderPath);
-  const [godotPath, setGodotPath] = useState(settings.godotPath);
   const [themeMode, setThemeMode] = useState<'auto' | 'dark' | 'light'>(settings.themeMode);
   const [saving, setSaving] = useState(false);
 
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSave({ vaultDir, blenderPath, godotPath, themeMode });
+      await onSave({ vaultDir, blenderPath, themeMode });
       onClose();
     } finally {
       setSaving(false);
@@ -66,16 +65,6 @@ export const SettingsModal: React.FC<Props> = ({ settings, onClose, onSave, onOp
             style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
             value={blenderPath}
             onChange={(e) => setBlenderPath(e.target.value)}
-          />
-        </div>
-
-        <div className="field-block">
-          <div className="field-label">本机 Godot 路径（用于一键本地打开 Godot 场景）</div>
-          <input
-            className="glass-input"
-            style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
-            value={godotPath}
-            onChange={(e) => setGodotPath(e.target.value)}
           />
         </div>
 

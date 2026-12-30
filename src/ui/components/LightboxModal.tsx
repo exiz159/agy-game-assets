@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, FolderOpen, X } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { getSemanticFileLabel } from '../../shared/semanticLabels.js';
-import { FILE_ROLE_SHORT_LABELS, getCategoryLabel, isPrimaryStageRole } from '../../shared/taxonomy.js';
+import { FILE_ROLE_SHORT_LABELS, getCategoryLabel } from '../../shared/taxonomy.js';
 import type { AssetItem, SpriteConfig, VaultBootstrap } from '../../shared/types.js';
 import { formatBytes } from '../bridge.js';
 import { MediaAndVfxViewer } from './MediaAndVfxViewer.js';
@@ -25,7 +25,7 @@ interface Props {
   onSaveFileSprite: (assetId: string, relPath: string, sprite: SpriteConfig) => void;
   onGenerateBlendPreview: (assetId: string, blendRelPath: string) => Promise<void>;
   onOpenLocal: (
-    mode: 'folder' | 'default' | 'blender' | 'godot' | 'source_project',
+    mode: 'folder' | 'default' | 'blender' | 'source_project',
     assetId: string,
     relPath?: string,
   ) => void;
@@ -69,10 +69,6 @@ export const LightboxModal: React.FC<Props> = ({
   }, [onClose]);
 
   const activeFile = asset.files.find((f) => f.relPath === activeRelPath) || asset.files[0];
-  const primaryStageFiles = asset.files.filter((f) => isPrimaryStageRole(f.role));
-  const extraImages = primaryStageFiles
-    .filter((f) => f.kind === 'image' && f.ext !== '.gif')
-    .map((f) => f.relPath);
   const activeSpriteCfg =
     (activeFile && asset.spriteMap?.[activeFile.relPath]) || {
       ...asset.sprite,
@@ -163,7 +159,6 @@ export const LightboxModal: React.FC<Props> = ({
                 relPath={activeFile.relPath}
                 isPixelCategory={asset.category === 'pixel'}
                 sprite={activeSpriteCfg}
-                extraImageFiles={extraImages}
                 siblingDeliverables={workbenchDeliverableImgs}
                 onSelectRelPath={setActiveRelPath}
                 fullscreen
@@ -187,6 +182,7 @@ export const LightboxModal: React.FC<Props> = ({
                   await onGenerateBlendPreview(asset.id, blendRel);
                 }}
                 onOpenLocal={(mode, rel) => onOpenLocal(mode, asset.id, rel)}
+                onBootstrapUpdated={onBootstrapUpdated}
                 onToast={onToast}
               />
             ) : null}

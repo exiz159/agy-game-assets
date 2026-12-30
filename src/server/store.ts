@@ -35,21 +35,6 @@ function detectDefaultBlender(): string {
   return 'D:\\Blender\\blender.exe';
 }
 
-function detectDefaultGodot(): string {
-  const candidates = [
-    'D:\\Godot_v4.8-stable_win64.exe\\Godot_v4.8-stable_win64.exe',
-    'D:\\Godot\\Godot.exe',
-  ];
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p)) return p;
-    } catch {
-      // ignore
-    }
-  }
-  return 'D:\\Godot_v4.8-stable_win64.exe\\Godot_v4.8-stable_win64.exe';
-}
-
 function emptyCustomTaxonomy(): CustomTaxonomy {
   return {
     collections: [],
@@ -77,7 +62,6 @@ export class SettingsStore {
     const defaults: VaultSettings = {
       vaultDir: process.env.GAME_ASSETS_VAULT_DIR || DEFAULT_VAULT_DIR,
       blenderPath: detectDefaultBlender(),
-      godotPath: detectDefaultGodot(),
       themeMode: 'auto',
       customTaxonomy: emptyCustomTaxonomy(),
     };
@@ -85,8 +69,12 @@ export class SettingsStore {
       if (fs.existsSync(this.settingsFile)) {
         const parsed = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8')) as Partial<VaultSettings>;
         return {
-          ...defaults,
-          ...parsed,
+          vaultDir: typeof parsed.vaultDir === 'string' && parsed.vaultDir.trim() ? parsed.vaultDir : defaults.vaultDir,
+          blenderPath: typeof parsed.blenderPath === 'string' ? parsed.blenderPath : defaults.blenderPath,
+          themeMode:
+            parsed.themeMode === 'auto' || parsed.themeMode === 'dark' || parsed.themeMode === 'light'
+              ? parsed.themeMode
+              : defaults.themeMode,
           customTaxonomy: {
             ...emptyCustomTaxonomy(),
             ...(parsed.customTaxonomy || {}),
@@ -138,9 +126,6 @@ export class SettingsStore {
     }
     if (typeof patch.blenderPath === 'string') {
       this.settings.blenderPath = patch.blenderPath.trim();
-    }
-    if (typeof patch.godotPath === 'string') {
-      this.settings.godotPath = patch.godotPath.trim();
     }
     if (patch.themeMode === 'auto' || patch.themeMode === 'dark' || patch.themeMode === 'light') {
       this.settings.themeMode = patch.themeMode;

@@ -2,44 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import type { AssetFileInfo, AssetSpec, SpriteConfig } from '../shared/types.js';
+import { injectVaultHtmlBridge } from '../shared/htmlPreviewBridge.js';
+import { RELATION_ROLE_LABELS } from '../shared/taxonomy.js';
+import type { AssetFileInfo, AssetRelation, AssetSpec, SpriteConfig } from '../shared/types.js';
 import { AssetVault, getMimeType } from './vault.js';
 
 export const PREVIEW_PORTS = [47892, 47893, 47894, 47895, 47896];
 
-const IFRAME_WHEEL_BRIDGE_SCRIPT = `<script data-vault-wheel-bridge="1">
-(function(){
-  if (window.__vaultWheelBridge) return;
-  window.__vaultWheelBridge = true;
-  window.addEventListener('wheel', function(e){
-    var el = e.target;
-    while (el && el !== document.body && el !== document.documentElement) {
-      if (el instanceof Element) {
-        var cs = window.getComputedStyle(el);
-        var oy = cs.overflowY;
-        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 4 && !e.ctrlKey) {
-          return;
-        }
-      }
-      el = el.parentElement;
-    }
-    e.preventDefault();
-    try {
-      window.parent.postMessage({ type: 'vault:iframe-wheel', deltaY: e.deltaY, ctrlKey: !!e.ctrlKey }, '*');
-    } catch (_) {}
-  }, { passive: false, capture: true });
-})();
-</script>`;
-
 export function injectIframeWheelBridge(html: string): string {
-  if (html.includes('data-vault-wheel-bridge="1"')) return html;
-  if (/<\/body>/i.test(html)) {
-    return html.replace(/<\/body>/i, `${IFRAME_WHEEL_BRIDGE_SCRIPT}\n</body>`);
-  }
-  if (/<\/html>/i.test(html)) {
-    return html.replace(/<\/html>/i, `${IFRAME_WHEEL_BRIDGE_SCRIPT}\n</html>`);
-  }
-  return `${html}\n${IFRAME_WHEEL_BRIDGE_SCRIPT}`;
+  return injectVaultHtmlBridge(html);
 }
 
 /**
@@ -219,8 +190,10 @@ export function formatAssetReferenceMarkdown(
     sprite: SpriteConfig;
     spriteMap: Record<string, SpriteConfig>;
     spec: AssetSpec;
+    relations?: AssetRelation[];
     sourceProjectPath: string;
   }>,
+  allAssetsLookup?: Map<string, { id: string; name: string; slug: string; folderPath: string }>,
 ): string {
   return assets
     .map((a, idx) => {
@@ -254,6 +227,17 @@ export function formatAssetReferenceMarkdown(
       }
 
       if (a.palette.length > 0) lines.push(`- 调色板：${a.palette.join(', ')}`);
+      if (a.relations && a.relations.length > 0) {
+        const relLines = a.relations.map((r) => {
+          const target = allAssetsLookup?.get(r.targetId);
+          const roleZh = RELATION_ROLE_LABELS[r.role] || r.role;
+          const targetDesc = target
+            ? `${target.name} (\`${target.slug || target.id}\`, 目录: \`${target.folderPath}\`)`
+            : `\`${r.targetId}\``;
+          return `  - [${roleZh}] ${targetDesc}${r.note ? ` — ${r.note}` : ''}`;
+        });
+        lines.push(`- 配套关联素材：\n${relLines.join('\n')}`);
+      }
       if (a.notes.trim()) lines.push(`- 制作说明：\n${a.notes.trim()}`);
       if (a.comfyPrompt.trim()) lines.push(`- ComfyUI 参数记录：\n${a.comfyPrompt.trim()}`);
 

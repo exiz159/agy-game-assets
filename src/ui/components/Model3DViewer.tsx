@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import {
   Bone,
   Box,
+  Camera,
   Crosshair,
+  Eye,
+  EyeOff,
   Grid3x3,
   Layers,
   Maximize2,
@@ -17,7 +19,9 @@ import {
   RefreshCw,
   RotateCcw,
   Sliders,
+  Sparkles,
   Sun,
+  Video,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -30,6 +34,7 @@ import {
 } from '../../shared/semanticLabels.js';
 import type { AssetFileInfo, AssetItem, VaultBootstrap } from '../../shared/types.js';
 import { base64ToArrayBuffer, callAppTool } from '../bridge.js';
+import { loadGltfFromBuffer } from '../utils/gltfSafeLoader.js';
 import {
   collectMaterialSlots,
   Material3DTuner,
@@ -52,6 +57,14 @@ interface Props {
 
 type LightPreset = 'studio' | 'warm' | 'night';
 type GridStepMode = 0 | 0.5 | 1 | 2;
+type CameraMode = 'perspective' | 'ortho';
+
+interface PartNodeItem {
+  id: string;
+  name: string;
+  visible: boolean;
+  object: THREE.Object3D;
+}
 
 interface MorphSliderDef {
   key: string;
@@ -99,6 +112,13 @@ export const Model3DViewer: React.FC<Props> = ({
   const [wireframe, setWireframe] = useState(false);
   const [gridStep, setGridStep] = useState<GridStepMode>(1);
   const [lightPreset, setLightPreset] = useState<LightPreset>('studio');
+  const [cameraMode, setCameraMode] = useState<CameraMode>('perspective');
+  const [pixelRender, setPixelRender] = useState(false);
+  const [capturingCover, setCapturingCover] = useState(false);
+
+  // Sub-mesh visibility toggles (e.g. modular ports, linked/standby states)
+  const [partNodes, setPartNodes] = useState<PartNodeItem[]>([]);
+  const [showPartsDrawer, setShowPartsDrawer] = useState(false);
 
   // Engineering overlays & metadata
   const [metricInfo, setMetricInfo] = useState<string>('');
@@ -126,7 +146,14 @@ export const Model3DViewer: React.FC<Props> = ({
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const perspCamRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const orthoCamRef = useRef<THREE.OrthographicCamera | null>(null);
+  const cameraRef = useRef<THREE.Camera | null>(null);
+  const cameraModeRef = useRef<CameraMode>('perspective');
+  const pixelRenderRef = useRef<boolean>(false);
+  const fullscreenRef = useRef<boolean>(fullscreen);
+  const renderFrameRef = useRef<(() => void) | null>(null);
+  const orthoBaseHalfHRef = useRef<number>(1.8);
   const controlsRef = useRef<OrbitControls | null>(null);
   const rootGroupRef = useRef<THREE.Group | null>(null);
   const loadedObjRef = useRef<THREE.Object3D | null>(null);
@@ -157,6 +184,10 @@ export const Model3DViewer: React.FC<Props> = ({
   useEffect(() => {
     animPlayingRef.current = animPlaying;
   }, [animPlaying]);
+
+  useEffect(() => {
+    fullscreenRef.current = fullscreen;
+  }, [fullscreen]);
 
   useEffect(() => {
     animSpeedRef.current = animSpeed;
@@ -219,6 +250,10 @@ export const Model3DViewer: React.FC<Props> = ({
     setAnchorCount(0);
     setHasSkeleton(false);
     setShowSkeleton(false);
+    setPartNodes([]);
+    setShowPartsDrawer(false);
+    setCameraMode('perspective');
+    cameraModeRef.current = 'perspective';
     setProjectedLabels([]);
     anchorMarkersRef.current = [];
     loadedObjRef.current = null;
@@ -226,12 +261,20 @@ export const Model3DViewer: React.FC<Props> = ({
 
     const width = el.clientWidth || 360;
     const height = el.clientHeight || 256;
+    const aspect = width / Math.max(1, height);
 
     const scene = new THREE.Scene();
     sceneRef.current = scene;
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.04, 500);
-    camera.position.set(2.8, 2.1, 3.2);
-    cameraRef.current = camera;
+    const perspCam = new THREE.PerspectiveCamera(42, aspect, 0.04, 500);
+    perspCam.position.set(2.8, 2.1, 3.2);
+    perspCamRef.current = perspCam;
+
+    const halfH = 1.8;
+    orthoBaseHalfHRef.current = halfH;
+    const orthoCam = new THREE.OrthographicCamera(-halfH * aspect, halfH * aspect, halfH, -halfH, -50, 500);
+    orthoCam.position.set(2.8, 2.1, 3.2);
+    orthoCamRef.current = orthoCam;
+    cameraRef.current = perspCam;
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -239,19 +282,66 @@ export const Model3DViewer: React.FC<Props> = ({
       preserveDrawingBuffer: true,
       powerPreference: 'high-performance',
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height);
+    const applyRendererResolution = (w: number, h: number) => {
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(w, h, false);
+      renderer.domElement.style.width = '100%';
+      renderer.domElement.style.height = '100%';
+      renderer.domElement.style.display = 'block';
+    };
+    applyRendererResolution(width, height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
     el.innerHTML = '';
     el.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
-    const controls = new OrbitControls(camera, renderer.domElement);
+    // Zero-MSAA low-res offscreen target + nearest-neighbor blit quad for authentic 3D pixel-art rendering
+    const rtType =
+      renderer.capabilities.isWebGL2 &&
+      (renderer.extensions.has('EXT_color_buffer_float') ||
+        renderer.extensions.has('EXT_color_buffer_half_float'))
+        ? THREE.HalfFloatType
+        : THREE.UnsignedByteType;
+    let pixelTarget: THREE.WebGLRenderTarget | null = null;
+    const blitScene = new THREE.Scene();
+    const blitCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const blitGeo = new THREE.PlaneGeometry(2, 2);
+    const blitMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      blending: THREE.NoBlending,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: true,
+    });
+    const blitMesh = new THREE.Mesh(blitGeo, blitMat);
+    blitScene.add(blitMesh);
+
+    const makeHelperXRay = (helper: THREE.Object3D, opacity = 0.95) => {
+      helper.renderOrder = 999;
+      helper.traverse((node) => {
+        node.renderOrder = 999;
+        const rawMat = (node as THREE.Mesh | THREE.Line).material;
+        if (!rawMat) return;
+        const mats = Array.isArray(rawMat) ? rawMat : [rawMat];
+        for (const mat of mats) {
+          mat.depthTest = false;
+          mat.depthWrite = false;
+          mat.transparent = true;
+          mat.opacity = opacity;
+          mat.needsUpdate = true;
+        }
+      });
+    };
+
+    const controls = new OrbitControls(perspCam, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
     controls.minDistance = 0.3;
     controls.maxDistance = 20;
+    controls.minZoom = 0.25;
+    controls.maxZoom = 12;
     controls.zoomSpeed = 1.15;
     controls.autoRotate = autoRotate;
     controls.autoRotateSpeed = 1.6;
@@ -338,6 +428,52 @@ export const Model3DViewer: React.FC<Props> = ({
       anchorMarkersRef.current = anchors;
       setAnchorCount(Math.max(0, anchors.length - 1));
 
+      // Collect meaningful toggleable sub-parts (unwraps single-child non-Mesh wrappers like Arm_* or building roots)
+      const collectedParts: PartNodeItem[] = [];
+      const seenPartIds = new Set<string>();
+      const hasMeshInside = (node: THREE.Object3D): boolean => {
+        if ((node as THREE.Mesh).isMesh) return true;
+        return node.children.some((c) => hasMeshInside(c));
+      };
+      const collectParts = (parent: THREE.Object3D, depth: number) => {
+        if (depth > 4 || collectedParts.length >= 36) return;
+        const candidates = parent.children.filter((ch) => {
+          if ((ch as THREE.Bone).isBone) return false;
+          const cleanName = ch.name?.trim() || '';
+          if (cleanName && ANCHOR_NODE_RE.test(cleanName) && !(ch as THREE.Mesh).isMesh) return false;
+          return hasMeshInside(ch);
+        });
+
+        // Unwrap single container node regardless of custom root name (e.g. Mechanical_Energy_Tower_3D_Pixel)
+        if (candidates.length === 1) {
+          const only = candidates[0];
+          if (!(only as THREE.Mesh).isMesh && only.children.length > 0) {
+            collectParts(only, depth + 1);
+            return;
+          }
+        }
+
+        for (const ch of candidates) {
+          if (collectedParts.length >= 36) break;
+          const cleanName = ch.name?.trim() || '';
+          const isGenericWrapper =
+            !cleanName || /^(scene|root|rootnode|armature|group|collection)$/i.test(cleanName);
+          if (isGenericWrapper && ch.children.length > 0 && !(ch as THREE.Mesh).isMesh) {
+            collectParts(ch, depth + 1);
+          } else if (cleanName && !seenPartIds.has(ch.uuid)) {
+            seenPartIds.add(ch.uuid);
+            collectedParts.push({
+              id: ch.uuid,
+              name: cleanName,
+              visible: ch.visible,
+              object: ch,
+            });
+          }
+        }
+      };
+      collectParts(obj, 0);
+      setPartNodes(collectedParts.length >= 2 ? collectedParts : []);
+
       // Fit object cleanly into stage while preserving exact localToWorld mapping on `obj`
       rootGroup.add(obj);
       const maxDim = Math.max(rawSize.x, rawSize.y, rawSize.z, 0.001);
@@ -353,7 +489,7 @@ export const Model3DViewer: React.FC<Props> = ({
       obj.position.y -= scaledBox.min.y;
       obj.updateMatrixWorld(true);
 
-      // Build 3D Origin & Anchor Gizmo Group (tracks true local (0,0,0) + Godot -Z forward + anchor spheres)
+      // Build 3D Origin & Anchor Gizmo Group (X-Ray always visible through opaque meshes!)
       const gizmoGroup = new THREE.Group();
       const axes = new THREE.AxesHelper(0.38);
       const forwardArrow = new THREE.ArrowHelper(
@@ -364,6 +500,8 @@ export const Model3DViewer: React.FC<Props> = ({
         0.11,
         0.06,
       );
+      makeHelperXRay(axes, 0.96);
+      makeHelperXRay(forwardArrow, 0.96);
       gizmoGroup.add(axes, forwardArrow);
       gizmoGroup.visible = showAnchorsRef.current;
       scene.add(gizmoGroup);
@@ -371,6 +509,7 @@ export const Model3DViewer: React.FC<Props> = ({
 
       if (foundBone) {
         const skel = new THREE.SkeletonHelper(obj);
+        makeHelperXRay(skel, 0.92);
         skel.visible = false;
         scene.add(skel);
         skeletonHelperRef.current = skel;
@@ -387,7 +526,8 @@ export const Model3DViewer: React.FC<Props> = ({
         pos: new THREE.Vector3(2.3, Math.max(1.2, finalCenter.y + 1.08), 2.8),
         target: finalCenter.clone(),
       };
-      camera.position.copy(defaultCamRef.current.pos);
+      perspCam.position.copy(defaultCamRef.current.pos);
+      orthoCam.position.copy(defaultCamRef.current.pos);
       controls.target.copy(defaultCamRef.current.target);
       controls.update();
     };
@@ -404,10 +544,7 @@ export const Model3DViewer: React.FC<Props> = ({
         if (ext === '.glb' || ext === '.gltf') {
           if (!fileData.base64) throw new Error('模型数据为空');
           const buffer = base64ToArrayBuffer(fileData.base64);
-          const loader = new GLTFLoader();
-          const gltf = await new Promise<{ scene: THREE.Group; animations: THREE.AnimationClip[] }>((res, rej) => {
-            loader.parse(buffer, '', res, rej);
-          });
+          const gltf = await loadGltfFromBuffer(buffer);
           if (cancelled) return;
           inspectAndFitObject(gltf.scene);
           if (gltf.animations && gltf.animations.length > 0) {
@@ -460,6 +597,40 @@ export const Model3DViewer: React.FC<Props> = ({
     const tmpWorldPos = new THREE.Vector3();
     let uiSyncFrame = 0;
 
+    const renderCurrentFrame = () => {
+      const activeCam = cameraRef.current || perspCam;
+      if (pixelRenderRef.current) {
+        const w = el.clientWidth || 360;
+        const h = el.clientHeight || 256;
+        const targetH = Math.max(84, Math.min(180, fullscreenRef.current ? 156 : 112));
+        const targetW = Math.max(84, Math.round((targetH * w) / Math.max(1, h)));
+        if (!pixelTarget || pixelTarget.width !== targetW || pixelTarget.height !== targetH) {
+          pixelTarget?.dispose();
+          pixelTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+            generateMipmaps: false,
+            samples: 0,
+            type: rtType,
+          });
+          blitMat.map = pixelTarget.texture;
+          blitMat.needsUpdate = true;
+        }
+        renderer.setRenderTarget(pixelTarget);
+        renderer.setClearColor(0x000000, 0);
+        renderer.clear();
+        renderer.render(scene, activeCam);
+        renderer.setRenderTarget(null);
+        renderer.setClearColor(0x000000, 0);
+        renderer.clear();
+        renderer.render(blitScene, blitCam);
+      } else {
+        renderer.setRenderTarget(null);
+        renderer.render(scene, activeCam);
+      }
+    };
+    renderFrameRef.current = renderCurrentFrame;
+
     const tick = () => {
       rafId = requestAnimationFrame(tick);
       const dt = clock.getDelta();
@@ -475,7 +646,8 @@ export const Model3DViewer: React.FC<Props> = ({
         originGizmoRef.current.position.copy(tmpWorldPos);
       }
 
-      renderer.render(scene, camera);
+      const activeCam = cameraRef.current || perspCam;
+      renderCurrentFrame();
 
       uiSyncFrame += 1;
       if (uiSyncFrame % 3 === 0) {
@@ -488,7 +660,7 @@ export const Model3DViewer: React.FC<Props> = ({
           const labels: ProjectedLabel[] = anchorMarkersRef.current.map((mk) => {
             tmpWorldPos.set(0, 0, 0);
             mk.node.localToWorld(tmpWorldPos);
-            tmpWorldPos.project(camera);
+            tmpWorldPos.project(activeCam);
             const visible = tmpWorldPos.z >= -1 && tmpWorldPos.z <= 1;
             return {
               id: mk.id,
@@ -509,9 +681,18 @@ export const Model3DViewer: React.FC<Props> = ({
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (w > 10 && h > 10) {
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        renderer.setSize(w, h);
+        const nextAspect = w / h;
+        perspCam.aspect = nextAspect;
+        perspCam.updateProjectionMatrix();
+
+        const hh = orthoBaseHalfHRef.current;
+        orthoCam.left = -hh * nextAspect;
+        orthoCam.right = hh * nextAspect;
+        orthoCam.top = hh;
+        orthoCam.bottom = -hh;
+        orthoCam.updateProjectionMatrix();
+
+        applyRendererResolution(w, h);
       }
     });
     ro.observe(el);
@@ -526,9 +707,15 @@ export const Model3DViewer: React.FC<Props> = ({
       clipsRef.current = [];
       rendererRef.current = null;
       sceneRef.current = null;
+      perspCamRef.current = null;
+      orthoCamRef.current = null;
       cameraRef.current = null;
       skeletonHelperRef.current = null;
       originGizmoRef.current = null;
+      renderFrameRef.current = null;
+      pixelTarget?.dispose();
+      blitGeo.dispose();
+      blitMat.dispose();
       scene.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const m = obj as THREE.Mesh;
@@ -548,6 +735,56 @@ export const Model3DViewer: React.FC<Props> = ({
   useEffect(() => {
     if (skeletonHelperRef.current) skeletonHelperRef.current.visible = showSkeleton;
   }, [showSkeleton]);
+
+  // Switch between Perspective and Orthographic camera seamlessly on OrbitControls
+  useEffect(() => {
+    cameraModeRef.current = cameraMode;
+    const persp = perspCamRef.current;
+    const ortho = orthoCamRef.current;
+    const ctrl = controlsRef.current;
+    const el = containerRef.current;
+    if (!persp || !ortho || !ctrl || !el) return;
+
+    const w = el.clientWidth || 360;
+    const h = el.clientHeight || 256;
+    const aspect = w / Math.max(1, h);
+
+    if (cameraMode === 'ortho') {
+      const dist = Math.max(0.5, persp.position.distanceTo(ctrl.target));
+      const halfH = Math.max(0.5, dist * Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)));
+      orthoBaseHalfHRef.current = halfH;
+      ortho.left = -halfH * aspect;
+      ortho.right = halfH * aspect;
+      ortho.top = halfH;
+      ortho.bottom = -halfH;
+      ortho.zoom = 1;
+      ortho.position.copy(persp.position);
+      ortho.lookAt(ctrl.target);
+      ortho.updateProjectionMatrix();
+      cameraRef.current = ortho;
+      ctrl.object = ortho;
+      ctrl.update();
+    } else {
+      const effHalfH = orthoBaseHalfHRef.current / Math.max(0.1, ortho.zoom);
+      const nextDist = Math.max(
+        0.5,
+        Math.min(18, effHalfH / Math.tan(THREE.MathUtils.degToRad(persp.fov / 2))),
+      );
+      const dir = ortho.position.clone().sub(ctrl.target).normalize();
+      if (dir.lengthSq() < 0.0001) dir.set(1, 0.8, 1).normalize();
+      persp.position.copy(ctrl.target).addScaledVector(dir, nextDist);
+      persp.aspect = aspect;
+      persp.updateProjectionMatrix();
+      cameraRef.current = persp;
+      ctrl.object = persp;
+      ctrl.update();
+    }
+  }, [cameraMode]);
+
+  // Toggle zero-MSAA low-res offscreen pixel-art rendering (simulates Godot 3D SubViewport!)
+  useEffect(() => {
+    pixelRenderRef.current = pixelRender;
+  }, [pixelRender]);
 
   useEffect(() => {
     const grp = rootGroupRef.current;
@@ -646,7 +883,11 @@ export const Model3DViewer: React.FC<Props> = ({
     const scene = sceneRef.current;
     const camera = cameraRef.current;
     if (!renderer || !scene || !camera) return null;
-    renderer.render(scene, camera);
+    if (renderFrameRef.current) {
+      renderFrameRef.current();
+    } else {
+      renderer.render(scene, camera);
+    }
     const dataUrl = renderer.domElement.toDataURL('image/png');
     return dataUrl.split(',')[1] || null;
   };
@@ -654,6 +895,13 @@ export const Model3DViewer: React.FC<Props> = ({
   const dollyCamera = (factor: number) => {
     const ctrl = controlsRef.current;
     if (!ctrl) return;
+    if (cameraModeRef.current === 'ortho' && orthoCamRef.current) {
+      const nextZoom = Math.max(0.25, Math.min(12, orthoCamRef.current.zoom / factor));
+      orthoCamRef.current.zoom = nextZoom;
+      orthoCamRef.current.updateProjectionMatrix();
+      ctrl.update();
+      return;
+    }
     const offset = ctrl.object.position.clone().sub(ctrl.target);
     const nextLen = Math.max(ctrl.minDistance, Math.min(ctrl.maxDistance, offset.length() * factor));
     offset.setLength(nextLen);
@@ -666,7 +914,64 @@ export const Model3DViewer: React.FC<Props> = ({
     if (!ctrl) return;
     ctrl.object.position.copy(defaultCamRef.current.pos);
     ctrl.target.copy(defaultCamRef.current.target);
+    if (orthoCamRef.current) {
+      orthoCamRef.current.zoom = 1;
+      orthoCamRef.current.updateProjectionMatrix();
+    }
     ctrl.update();
+  };
+
+  const handleQuickCaptureCover = async () => {
+    if (!asset || capturingCover) return;
+    const pngBase64 = captureViewportPngBase64();
+    if (!pngBase64) {
+      onToast?.('3D 画面尚未就绪，请稍后再试');
+      return;
+    }
+    setCapturingCover(true);
+    try {
+      const coverRel =
+        asset.isLooseFile || asset.files.some((f) => f.relPath.startsWith('gallery/') || f.relPath.startsWith('main/'))
+          ? 'gallery/cover.png'
+          : 'cover.png';
+      const res = await callAppTool<{ asset: AssetItem; bootstrap: VaultBootstrap }>(
+        app,
+        'app_write_asset_files',
+        {
+          id: asset.id,
+          files: [{ relPath: coverRel, base64: pngBase64 }],
+          setPreviewFile: coverRel,
+        },
+      );
+      if (res.bootstrap && onBootstrapUpdated) {
+        onBootstrapUpdated(res.bootstrap, res.asset?.id);
+      }
+      onToast?.('已将当前 3D 视角拍立得设为素材封面（列表缩略图已刷新）');
+    } catch (e) {
+      onToast?.(e instanceof Error ? e.message : '保存封面失败');
+    } finally {
+      setCapturingCover(false);
+    }
+  };
+
+  const togglePartVisibility = (partId: string) => {
+    setPartNodes((prev) =>
+      prev.map((p) => {
+        if (p.id !== partId) return p;
+        const nextVis = !p.visible;
+        p.object.visible = nextVis;
+        return { ...p, visible: nextVis };
+      }),
+    );
+  };
+
+  const showAllParts = () => {
+    setPartNodes((prev) =>
+      prev.map((p) => {
+        p.object.visible = true;
+        return { ...p, visible: true };
+      }),
+    );
   };
 
   const cycleGrid = () => {
@@ -705,11 +1010,37 @@ export const Model3DViewer: React.FC<Props> = ({
             ) : null,
           )}
 
-        {!fullscreen && onExpand && (
-          <button type="button" className="stage-expand-btn" onClick={onExpand}>
-            <Maximize2 size={12} /> 放大预览
+        <div className="stage-top-actions">
+          {asset && !loading && !error && (
+            <button
+              type="button"
+              className="stage-top-btn"
+              disabled={capturingCover}
+              onClick={() => void handleQuickCaptureCover()}
+              title="将当前 3D 旋转角度、打光与渲染模式拍立得保存为素材封面"
+            >
+              <Camera size={12} /> {capturingCover ? '保存中' : '设封面'}
+            </button>
+          )}
+          {!fullscreen && onExpand && (
+            <button type="button" className="stage-top-btn" onClick={onExpand}>
+              <Maximize2 size={12} /> 放大
+            </button>
+          )}
+        </div>
+
+        {/* Floating Corner Camera Zoom/Reset Pill (frees up bottom toolbar width in narrow panes!) */}
+        <div className="stage-corner-cam">
+          <button type="button" className="cam-mini-btn" onClick={() => dollyCamera(1.25)} title="拉远镜头">
+            <ZoomOut size={11.5} />
           </button>
-        )}
+          <button type="button" className="cam-mini-btn" onClick={() => dollyCamera(0.8)} title="拉近镜头">
+            <ZoomIn size={11.5} />
+          </button>
+          <button type="button" className="cam-mini-btn" onClick={resetCamera} title="重置视角">
+            <RotateCcw size={11.5} />
+          </button>
+        </div>
 
         {loading && (
           <div
@@ -816,27 +1147,31 @@ export const Model3DViewer: React.FC<Props> = ({
       {/* Zone 3: Unified Action Capsules & Frame Timeline Scrubber (hidden automatically on static 3D models) */}
       {animNames.length > 0 && (
         <div className="stage-timeline-bar">
-          <div className="pill-scroll">
-            {animNames.map((n, idx) => (
-              <button
-                key={idx}
-                type="button"
-                className={`tag-chip ${activeAnim === idx ? 'active' : ''}`}
-                onClick={() => handleSelectAnim(idx)}
-              >
-                {n}
-              </button>
-            ))}
-          </div>
+          {animNames.length > 1 && (
+            <div className="pill-scroll">
+              {animNames.map((n, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className={`tag-chip ${activeAnim === idx ? 'active' : ''}`}
+                  onClick={() => handleSelectAnim(idx)}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="timeline-scrubber-row">
             <button
               type="button"
               className="btn btn-sm"
+              style={{ padding: '0 7px' }}
               onClick={() => setAnimPlaying((v) => !v)}
               title={animPlaying ? '暂停动画' : '播放动画'}
             >
               {animPlaying ? <Pause size={11.5} /> : <Play size={11.5} />}
+              {animNames.length === 1 && <span>{animNames[0]}</span>}
             </button>
             <input
               type="range"
@@ -858,16 +1193,16 @@ export const Model3DViewer: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Zone 4: Unified Environment, Engineering Gizmos & Material Recolor Toolbar */}
-      <div className="stage-toolbar">
-        <div className="stage-group">
+      {/* Zone 4: Single-Row Scrollable Environment, Gizmos & Material Recolor Toolbar (never wraps into messy multi-line blocks!) */}
+      <div className="stage-toolbar stage-toolbar-nowrap">
+        <div className="stage-scroll-row">
           <button
             type="button"
             className={`btn btn-sm ${autoRotate ? 'btn-primary' : ''}`}
             onClick={() => setAutoRotate((v) => !v)}
             title="切换自动旋转"
           >
-            <RefreshCw size={11.5} /> 旋转
+            <RefreshCw size={11} /> 旋转
           </button>
           <button
             type="button"
@@ -875,7 +1210,7 @@ export const Model3DViewer: React.FC<Props> = ({
             onClick={() => setWireframe((v) => !v)}
             title="切换网格线框检视"
           >
-            <Box size={11.5} /> 线框
+            <Box size={11} /> 线框
           </button>
           <button
             type="button"
@@ -883,18 +1218,47 @@ export const Model3DViewer: React.FC<Props> = ({
             onClick={cycleGrid}
             title="切换真实米制地面参考格 (1m → 2m → 0.5m → 关)"
           >
-            <Grid3x3 size={11.5} /> {gridStep > 0 ? `${gridStep}m格` : '网格关'}
+            <Grid3x3 size={11} /> {gridStep > 0 ? `${gridStep}m格` : '网格关'}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${cameraMode === 'ortho' ? 'btn-primary' : ''}`}
+            onClick={() => setCameraMode((m) => (m === 'perspective' ? 'ortho' : 'perspective'))}
+            title="切换透视视角 / 正交无畸变视角（检视 3D 像素建筑、塔防等距模型极佳）"
+          >
+            <Video size={11} /> {cameraMode === 'ortho' ? '正交' : '透视'}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${pixelRender ? 'btn-primary' : ''}`}
+            onClick={() => setPixelRender((v) => !v)}
+            title="开启低清整数像素渲染（在预览台直接模拟 Godot 3D 像素风 SubViewport 效果）"
+          >
+            <Sparkles size={11} /> 像素化
           </button>
           <button type="button" className="btn btn-sm" onClick={cycleLight} title="切换标准光照环境">
-            <Sun size={11.5} /> {lightPreset === 'studio' ? '棚拍' : lightPreset === 'warm' ? '暖阳' : '暗夜'}
+            <Sun size={11} /> {lightPreset === 'studio' ? '棚拍' : lightPreset === 'warm' ? '暖阳' : '暗夜'}
           </button>
+          {partNodes.length >= 2 && (
+            <button
+              type="button"
+              className={`btn btn-sm ${showPartsDrawer || partNodes.some((p) => !p.visible) ? 'btn-primary' : ''}`}
+              onClick={() => {
+                setShowMaterialTuner(false);
+                setShowPartsDrawer((v) => !v);
+              }}
+              title="勾选显隐模型内部命名子部件（如建筑联通/待机接口、武器配件等）"
+            >
+              <Layers size={11} /> 部件({partNodes.filter((p) => p.visible).length}/{partNodes.length})
+            </button>
+          )}
           <button
             type="button"
             className={`btn btn-sm ${showAnchors ? 'btn-primary' : ''}`}
             onClick={() => setShowAnchors((v) => !v)}
             title="叠显模型真实 (0,0,0) 枢轴原点、Godot -Z 前向箭头与 Anchor_* 语义挂点"
           >
-            <Crosshair size={11.5} /> 挂点{anchorCount > 0 ? `(${anchorCount})` : ''}
+            <Crosshair size={11} /> 挂点{anchorCount > 0 ? `(${anchorCount})` : ''}
           </button>
           {hasSkeleton && (
             <button
@@ -903,7 +1267,7 @@ export const Model3DViewer: React.FC<Props> = ({
               onClick={() => setShowSkeleton((v) => !v)}
               title="叠显骨骼绑定层级 (SkeletonHelper)"
             >
-              <Bone size={11.5} /> 骨骼
+              <Bone size={11} /> 骨骼
             </button>
           )}
           {morphDefs.length > 0 && (
@@ -913,33 +1277,71 @@ export const Model3DViewer: React.FC<Props> = ({
               onClick={() => setShowMorphBar((v) => !v)}
               title="显示/收起形态键变形控制滑条"
             >
-              <Sliders size={11.5} /> 形态({morphDefs.length})
+              <Sliders size={11} /> 形态({morphDefs.length})
             </button>
           )}
-        </div>
-
-        <div className="stage-group">
-          <button type="button" className="btn btn-sm" onClick={() => dollyCamera(1.25)} title="拉远镜头">
-            <ZoomOut size={11.5} />
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => dollyCamera(0.8)} title="拉近镜头">
-            <ZoomIn size={11.5} />
-          </button>
-          <button type="button" className="btn btn-sm" onClick={resetCamera} title="重置视角">
-            <RotateCcw size={11.5} />
-          </button>
           {asset && (
             <button
               type="button"
               className={`btn btn-sm ${showMaterialTuner ? 'btn-primary' : ''}`}
-              onClick={() => setShowMaterialTuner((v) => !v)}
-              title="打开 3D 材质槽实时换色、发光微调、拍立得封面与新 .glb 变体保存"
+              onClick={() => {
+                setShowPartsDrawer(false);
+                setShowMaterialTuner((v) => !v);
+              }}
+              title="打开 3D 材质槽实时换色、发光微调与新 .glb 变体保存"
             >
-              <Palette size={11.5} /> 换色/封面
+              <Palette size={11} /> 材质换色
             </button>
           )}
         </div>
       </div>
+
+      {/* Expandable Named Sub-Mesh Visibility Drawer */}
+      {showPartsDrawer && partNodes.length >= 2 && (
+        <div className="recolor-drawer" style={{ maxHeight: 175 }}>
+          <div className="recolor-drawer-header">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12 }}>
+              <Layers size={13} style={{ color: 'var(--accent-text)' }} />
+              子部件显隐切换 ({partNodes.filter((p) => p.visible).length}/{partNodes.length})
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              {partNodes.some((p) => !p.visible) && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ height: 22, fontSize: 11 }}
+                  onClick={showAllParts}
+                >
+                  全部显示
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-icon btn-sm"
+                style={{ width: 22, height: 22 }}
+                onClick={() => setShowPartsDrawer(false)}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <div className="chip-cloud" style={{ padding: 0 }}>
+            {partNodes.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`tag-chip ${p.visible ? 'active' : ''}`}
+                style={{ opacity: p.visible ? 1 : 0.55 }}
+                onClick={() => togglePartVisibility(p.id)}
+                title={p.visible ? `点击隐藏部件 ${p.name}` : `点击显示部件 ${p.name}`}
+              >
+                {p.visible ? <Eye size={10.5} /> : <EyeOff size={10.5} />}
+                <span>{p.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Expandable 3D Material Recolor & Polaroid Cover Drawer */}
       {showMaterialTuner && asset && (

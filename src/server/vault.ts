@@ -13,12 +13,17 @@ import type {
   AssetHealthReport,
   AssetItem,
   AssetMetaDisk,
+  AssetRelation,
+  AssetRelationRole,
+  AssetSnapshotInfo,
   DiskFileRole,
   FileMovePlanItem,
   FileRole,
   FormatIssueCode,
   SpriteConfig,
   VaultBootstrap,
+  VaultHealthAssetSummary,
+  VaultHealthSummary,
 } from '../shared/types.js';
 import {
   classifyFileKind,
@@ -52,9 +57,41 @@ import {
 import { computeFolderSignature, VaultScanCache } from './scanCache.js';
 import { filterAssets, normalizeTaxonomyTags, type AssetSearchParams } from './search.js';
 import { SettingsStore } from './store.js';
+import {
+  createAssetSnapshot,
+  deleteAssetSnapshot,
+  listAssetSnapshots,
+  restoreAssetSnapshot,
+} from './versionStore.js';
 
 const META_FILENAME = 'asset.json';
 const MAX_SCAN_FILES = 2000;
+const VALID_RELATION_ROLES = new Set<AssetRelationRole>([
+  'ammo_projectile',
+  'muzzle_or_hit_vfx',
+  'sfx_audio',
+  'snap_module',
+  'variant_2d_3d',
+  'custom',
+]);
+
+function normalizeRelations(raw: AssetRelation[] | undefined, selfId?: string): AssetRelation[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AssetRelation[] = [];
+  const seen = new Set<string>();
+  for (const r of raw) {
+    if (!r || typeof r !== 'object') continue;
+    const targetId = String(r.targetId || '').trim();
+    if (!targetId || (selfId && targetId === selfId)) continue;
+    const role: AssetRelationRole = VALID_RELATION_ROLES.has(r.role) ? r.role : 'custom';
+    const key = `${role}::${targetId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const note = r.note?.trim();
+    out.push(note ? { targetId, role, note } : { targetId, role });
+  }
+  return out;
+}
 
 export function getMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -258,6 +295,7 @@ export class AssetVault {
       ...(normalizedOverrides ? { fileRolesOverride: normalizedOverrides } : {}),
       ...(cleanedMeta.fileLabels ? { fileLabels: cleanedMeta.fileLabels } : {}),
       spec: cleanSpec(meta.spec),
+      relations: normalizeRelations(meta.relations, folderName),
       sourceProjectPath: (meta.sourceProjectPath || '').trim(),
       comfyPrompt: inferred.comfyPrompt,
       folderPath: fullPath,
@@ -371,6 +409,7 @@ export class AssetVault {
       ...(normalizedOverrides ? { fileRolesOverride: normalizedOverrides } : {}),
       ...(cleanedMeta.fileLabels ? { fileLabels: cleanedMeta.fileLabels } : {}),
       spec: cleanSpec(meta.spec),
+      relations: normalizeRelations(meta.relations, id),
       sourceProjectPath: (meta.sourceProjectPath || '').trim(),
       comfyPrompt: inferred.comfyPrompt,
       folderPath: vaultDir,
@@ -610,6 +649,13 @@ export class AssetVault {
         patch.spec !== undefined
           ? cleanSpec({ ...item.spec, ...patch.spec })
           : existing.spec || item.spec,
+      ...(patch.relations !== undefined
+        ? normalizeRelations(patch.relations, item.id).length > 0
+          ? { relations: normalizeRelations(patch.relations, item.id) }
+          : {}
+        : existing.relations && existing.relations.length > 0
+          ? { relations: normalizeRelations(existing.relations, item.id) }
+          : {}),
       sourceProjectPath:
         patch.sourceProjectPath !== undefined
           ? patch.sourceProjectPath.trim()
@@ -660,6 +706,19 @@ export class AssetVault {
     const folderUsesStandardBuckets =
       !item.isLooseFile &&
       ['main', 'engine', 'gallery', 'source'].some((sub) => fs.existsSync(path.join(item.folderPath, sub)));
+
+    const willMutateDiskFiles =
+      Boolean(params.addPaths && params.addPaths.length > 0) ||
+      Boolean(params.syncFromSource) ||
+      Boolean(params.normalizeLayout) ||
+      Boolean(params.autoRepair);
+    if (willMutateDiskFiles && !item.isLooseFile) {
+      const reasons: string[] = [];
+      if (params.addPaths?.length) reasons.push(`追加/覆盖 ${params.addPaths.length} 个路径`);
+      if (params.syncFromSource) reasons.push('源工程同步');
+      if (params.normalizeLayout || params.autoRepair) reasons.push('标准化与格式修复');
+      createAssetSnapshot(item.folderPath, `增量更新前 (${reasons.join(' + ')})`);
+    }
 
     if (params.addPaths && params.addPaths.length > 0) {
       if (item.isLooseFile) {
@@ -716,6 +775,7 @@ export class AssetVault {
         normalizeLayout: shouldNormalize,
         renameFolderToSlug: params.renameFolderToSlug,
         issueCodes: params.autoRepair ? undefined : ['flat_unorganized_layout', 'quoted_or_stale_meta_keys'],
+        skipSnapshot: willMutateDiskFiles,
       });
       updated = rep.asset;
       movedFiles = rep.movedFiles;
@@ -732,12 +792,137 @@ export class AssetVault {
     return diagnoseAssetFormat(item, rawMeta);
   }
 
+  diagnoseAllAssets(): VaultHealthSummary {
+    const items = this.list();
+    const summaries: VaultHealthAssetSummary[] = [];
+    let totalIssues = 0;
+    let totalMovesPlanned = 0;
+    let nonAsciiFolders = 0;
+
+    for (const item of items) {
+      const rawMeta = this.readMetaDisk(this.getMetaPathForItem(item));
+      const rep = diagnoseAssetFormat(item, rawMeta);
+      if (rep.issues.length > 0 || rep.movePlan.length > 0) {
+        totalIssues += rep.issues.length;
+        totalMovesPlanned += rep.movePlan.length;
+        if (rep.hasNonAsciiFolder) nonAsciiFolders += 1;
+        summaries.push({
+          assetId: item.id,
+          name: item.name,
+          slug: rep.suggestedSlug,
+          category: item.category,
+          isStandardLayout: rep.isStandardLayout,
+          hasNonAsciiFolder: rep.hasNonAsciiFolder,
+          moveCount: rep.movePlan.length,
+          issues: rep.issues,
+        });
+      }
+    }
+
+    return {
+      totalAssets: items.length,
+      healthyAssets: items.length - summaries.length,
+      assetsWithIssues: summaries.length,
+      totalIssues,
+      totalMovesPlanned,
+      nonAsciiFolders,
+      items: summaries,
+    };
+  }
+
+  batchRepairAllAssets(params: {
+    assetIds?: string[];
+    normalizeLayout?: boolean;
+    renameFolderToSlug?: boolean;
+    fixFormatIssues?: boolean;
+  }): {
+    processedAssets: number;
+    totalMovedFiles: number;
+    totalRenamedFolders: number;
+    totalRepairedIssues: number;
+    idRemap: Record<string, string>;
+    summary: VaultHealthSummary;
+  } {
+    const allItems = [...this.list()];
+    const targetSet =
+      params.assetIds && params.assetIds.length > 0 ? new Set(params.assetIds) : null;
+
+    let processedAssets = 0;
+    let totalMovedFiles = 0;
+    let totalRenamedFolders = 0;
+    let totalRepairedIssues = 0;
+    const idRemap: Record<string, string> = {};
+
+    const formatOnlyCodes: FormatIssueCode[] = [
+      'quoted_or_stale_meta_keys',
+      'misconfigured_preview_sprite',
+      'misconfigured_static_base_sprite',
+      'unconfigured_pixel_strip',
+      'suboptimal_showcase_default',
+      'category_mismatch',
+    ];
+
+    for (const item of allItems) {
+      if (targetSet && !targetSet.has(item.id)) continue;
+      const rawMeta = this.readMetaDisk(this.getMetaPathForItem(item));
+      const rep = diagnoseAssetFormat(item, rawMeta);
+      if (rep.issues.length === 0 && rep.movePlan.length === 0) continue;
+
+      const codesToRun: FormatIssueCode[] = [];
+      if (params.fixFormatIssues !== false) {
+        codesToRun.push(...formatOnlyCodes);
+      }
+      if (params.normalizeLayout !== false) {
+        codesToRun.push('loose_single_file', 'flat_unorganized_layout');
+      }
+      if (params.renameFolderToSlug) {
+        codesToRun.push('non_ascii_folder_name');
+      }
+      if (codesToRun.length === 0) continue;
+
+      const res = this.repairAndNormalizeAsset({
+        id: item.id,
+        normalizeLayout: params.normalizeLayout !== false,
+        renameFolderToSlug: Boolean(params.renameFolderToSlug),
+        issueCodes: codesToRun,
+      });
+
+      if (
+        res.movedFiles.length > 0 ||
+        res.renamedFolder ||
+        res.repairedCodes.length > 0
+      ) {
+        processedAssets += 1;
+        totalMovedFiles += res.movedFiles.length;
+        if (res.renamedFolder) totalRenamedFolders += 1;
+        totalRepairedIssues += res.repairedCodes.length;
+        if (res.asset.id !== item.id) {
+          idRemap[item.id] = res.asset.id;
+        }
+      }
+    }
+
+    // Ensure full cache consistency after batch directory moves/renames
+    this.scan(true);
+    const nextSummary = this.diagnoseAllAssets();
+
+    return {
+      processedAssets,
+      totalMovedFiles,
+      totalRenamedFolders,
+      totalRepairedIssues,
+      idRemap,
+      summary: nextSummary,
+    };
+  }
+
   repairAndNormalizeAsset(params: {
     id: string;
     normalizeLayout?: boolean;
     renameFolderToSlug?: boolean;
     issueCodes?: FormatIssueCode[];
     customSpriteOverrides?: Record<string, { cols: number; rows: number; fps: number }>;
+    skipSnapshot?: boolean;
   }): {
     asset: AssetItem;
     report: AssetHealthReport;
@@ -752,6 +937,10 @@ export class AssetVault {
     const rawMeta = this.readMetaDisk(this.getMetaPathForItem(item));
     const oldId = item.id;
     const wasLoose = item.isLooseFile;
+
+    if (!params.skipSnapshot && !wasLoose) {
+      createAssetSnapshot(item.folderPath, '标准化整理/格式修复前');
+    }
 
     const execRes = executeNormalizeAndRepairOnDisk({
       item,
@@ -772,6 +961,11 @@ export class AssetVault {
       this.cache = this.cache.filter((a) => a.id !== oldId);
     }
 
+    // Keep cross-asset relations intact when an asset folder ID is renamed or promoted from a loose file
+    if (execRes.finalFolderId !== oldId) {
+      this.remapIncomingRelationTarget(oldId, execRes.finalFolderId);
+    }
+
     const refreshed = this.refreshSingleAssetInCache(execRes.finalFolderId);
     if (!refreshed) throw new Error('整理与修复后未能重新读取素材');
     const nextReport = this.diagnoseAsset(refreshed.id);
@@ -785,6 +979,45 @@ export class AssetVault {
     };
   }
 
+  private remapIncomingRelationTarget(oldTargetId: string, newTargetId: string): void {
+    for (const other of this.list()) {
+      if (other.id === oldTargetId || other.id === newTargetId) continue;
+      if (!other.relations?.some((r) => r.targetId === oldTargetId)) continue;
+      const nextRels = other.relations.map((r) =>
+        r.targetId === oldTargetId ? { ...r, targetId: newTargetId } : r,
+      );
+      this.updateAsset(other.id, { relations: nextRels });
+    }
+  }
+
+  listAssetVersions(id: string): AssetSnapshotInfo[] {
+    const item = this.getById(id);
+    if (!item) throw new Error(`找不到素材: ${id}`);
+    if (item.isLooseFile) return [];
+    return listAssetSnapshots(item.folderPath);
+  }
+
+  rollbackAssetVersion(
+    id: string,
+    versionId: string,
+  ): {
+    asset: AssetItem;
+    restored: AssetSnapshotInfo;
+    safetyBackup: AssetSnapshotInfo | null;
+    versions: AssetSnapshotInfo[];
+  } {
+    const item = this.getById(id);
+    if (!item) throw new Error(`找不到素材: ${id}`);
+    if (item.isLooseFile) {
+      throw new Error('散落单文件暂无历史快照，请先标准化转为目录包');
+    }
+    const { restored, safetyBackup } = restoreAssetSnapshot(item.folderPath, versionId);
+    const refreshed = this.refreshSingleAssetInCache(item.id);
+    if (!refreshed) throw new Error('版本回退后未能重新读取素材');
+    const versions = listAssetSnapshots(refreshed.folderPath);
+    return { asset: refreshed, restored, safetyBackup, versions };
+  }
+
   writeAssetFiles(params: {
     id: string;
     files: Array<{ relPath: string; base64: string }>;
@@ -795,8 +1028,20 @@ export class AssetVault {
     let item = this.getById(params.id);
     if (!item) throw new Error(`找不到素材: ${params.id}`);
     if (item.isLooseFile) {
-      const promoted = this.repairAndNormalizeAsset({ id: item.id, normalizeLayout: true });
+      const promoted = this.repairAndNormalizeAsset({ id: item.id, normalizeLayout: true, skipSnapshot: true });
       item = promoted.asset;
+    }
+
+    // Snapshot before overwriting deliverables/models/textures (skip snapshot churn for pure cover.png updates)
+    const isCoverOnlyWrite =
+      params.files.length > 0 &&
+      params.files.every((f) => /(^|\/)cover\.png$/i.test(f.relPath.replace(/\\/g, '/')));
+    if (!isCoverOnlyWrite) {
+      const names = params.files.slice(0, 2).map((f) => path.posix.basename(f.relPath.replace(/\\/g, '/'))).join(', ');
+      createAssetSnapshot(
+        item.folderPath,
+        `库内覆盖文件前 (${names}${params.files.length > 2 ? ` 等 ${params.files.length} 项` : ''})`,
+      );
     }
 
     for (const f of params.files) {
@@ -888,7 +1133,11 @@ export class AssetVault {
   syncAssetFromSource(id: string): { asset: AssetItem; syncedFiles: string[]; sourceDir: string } {
     const item = this.getById(id);
     if (!item) throw new Error(`找不到素材: ${id}`);
+    const preSnap = !item.isLooseFile ? createAssetSnapshot(item.folderPath, '从源工程同步前') : null;
     const res = syncMatchingFilesFromSourceProject(item);
+    if (res.syncedFiles.length === 0 && preSnap) {
+      deleteAssetSnapshot(item.folderPath, preSnap.id);
+    }
     const refreshed =
       res.syncedFiles.length > 0
         ? this.updateAsset(item.id, {})
@@ -1004,6 +1253,8 @@ export class AssetVault {
       category?: AssetCategory;
       addUsageTag?: string;
       addStyleTag?: string;
+      addRelation?: AssetRelation;
+      removeRelationTargetId?: string;
     },
   ): number {
     let count = 0;
@@ -1013,6 +1264,8 @@ export class AssetVault {
     const moveTo = patch.moveToCollection?.trim();
     const addUsage = patch.addUsageTag?.trim();
     const addStyle = patch.addStyleTag?.trim();
+    const addRel = patch.addRelation?.targetId?.trim() ? patch.addRelation : undefined;
+    const remRelTarget = patch.removeRelationTargetId?.trim();
 
     if (addCol) this.store.addCustomTag('collections', addCol);
     if (moveTo) this.store.addCustomTag('collections', moveTo);
@@ -1046,6 +1299,14 @@ export class AssetVault {
       }
       if (addStyle && !item.styleTags.includes(addStyle)) {
         nextPatch.styleTags = [...item.styleTags, addStyle];
+      }
+      if (addRel && addRel.targetId !== item.id) {
+        const merged = normalizeRelations([...(item.relations || []), addRel], item.id);
+        if (merged.length !== (item.relations || []).length) {
+          nextPatch.relations = merged;
+        }
+      } else if (remRelTarget && (item.relations || []).some((r) => r.targetId === remRelTarget)) {
+        nextPatch.relations = (item.relations || []).filter((r) => r.targetId !== remRelTarget);
       }
       if (Object.keys(nextPatch).length > 0) {
         this.updateAsset(item.id, nextPatch);
@@ -1109,10 +1370,20 @@ export class AssetVault {
     includePreview?: boolean;
     subfolderName?: string;
     generateGodotTres?: boolean;
-  }): ExportToProjectResult {
+    includeRelated?: boolean;
+  }): ExportToProjectResult & {
+    exportedRelated?: Array<{
+      id: string;
+      name: string;
+      slug: string;
+      role: AssetRelationRole;
+      exportedDir: string;
+      copiedFiles: string[];
+    }>;
+  } {
     const item = this.getById(params.assetId);
     if (!item) throw new Error(`找不到素材: ${params.assetId}`);
-    return executeExportToProject({
+    const primaryRes = executeExportToProject({
       item,
       targetDir: params.targetDir,
       includePreview: params.includePreview,
@@ -1120,6 +1391,47 @@ export class AssetVault {
       generateGodotTres: params.generateGodotTres,
       resolveFilePath: (relPath) => this.resolveAssetFilePath(item.id, relPath),
     });
+
+    if (!params.includeRelated || !item.relations || item.relations.length === 0) {
+      return primaryRes;
+    }
+
+    const exportedRelated: Array<{
+      id: string;
+      name: string;
+      slug: string;
+      role: AssetRelationRole;
+      exportedDir: string;
+      copiedFiles: string[];
+    }> = [];
+    const seen = new Set<string>([item.id]);
+
+    for (const rel of item.relations) {
+      if (seen.has(rel.targetId)) continue;
+      const target = this.getById(rel.targetId);
+      if (!target || seen.has(target.id)) continue;
+      seen.add(target.id);
+      const relRes = executeExportToProject({
+        item: target,
+        targetDir: params.targetDir,
+        includePreview: params.includePreview,
+        generateGodotTres: params.generateGodotTres,
+        resolveFilePath: (relPath) => this.resolveAssetFilePath(target.id, relPath),
+      });
+      exportedRelated.push({
+        id: target.id,
+        name: target.name,
+        slug: relRes.exportSlug,
+        role: rel.role,
+        exportedDir: relRes.exportedDir,
+        copiedFiles: relRes.copiedFiles,
+      });
+    }
+
+    return {
+      ...primaryRes,
+      ...(exportedRelated.length > 0 ? { exportedRelated } : {}),
+    };
   }
 
   deleteAsset(id: string): { trashedTo: string } {
@@ -1313,6 +1625,9 @@ export class AssetVault {
       ...(metaPatch?.fileRoles ? { fileRoles: metaPatch.fileRoles } : {}),
       ...(metaPatch?.fileLabels ? { fileLabels: metaPatch.fileLabels } : {}),
       ...(metaPatch?.spec && Object.keys(cleanSpec(metaPatch.spec)).length > 0 ? { spec: cleanSpec(metaPatch.spec) } : {}),
+      ...(metaPatch?.relations && normalizeRelations(metaPatch.relations, folderId).length > 0
+        ? { relations: normalizeRelations(metaPatch.relations, folderId) }
+        : {}),
       ...(metaPatch?.sourceProjectPath ? { sourceProjectPath: metaPatch.sourceProjectPath.trim() } : {}),
       comfyPrompt: metaPatch?.comfyPrompt || inferred.comfyPrompt,
       createdAt: now,
@@ -1332,6 +1647,7 @@ export class AssetVault {
         id: created.id,
         normalizeLayout: true,
         issueCodes: ['flat_unorganized_layout', 'quoted_or_stale_meta_keys'],
+        skipSnapshot: true,
       });
       created = normRes.asset;
     }
@@ -1390,7 +1706,15 @@ export class AssetVault {
     const blenderExe = settings.blenderPath || 'D:\\Blender\\blender.exe';
     const fullBlend = this.resolveAssetFilePath(item.id, blendFile.relPath);
     const stem = path.basename(fullBlend, path.extname(fullBlend));
-    const outGlbFull = path.join(path.dirname(fullBlend), `${stem}_preview.glb`);
+    const useGalleryBucket =
+      !item.isLooseFile &&
+      (item.files.some(
+        (f) => f.relPath.startsWith('gallery/') || f.relPath.startsWith('main/') || f.relPath.startsWith('source/'),
+      ) ||
+        fs.existsSync(path.join(item.folderPath, 'gallery')));
+    const outDir = useGalleryBucket ? path.join(item.folderPath, 'gallery') : path.dirname(fullBlend);
+    fs.mkdirSync(outDir, { recursive: true });
+    const outGlbFull = path.join(outDir, `${stem}_preview.glb`);
     const outGlbRel = path.relative(item.folderPath, outGlbFull).replace(/\\/g, '/');
 
     const log = await runHeadlessBlenderGlbExport({
@@ -1406,7 +1730,7 @@ export class AssetVault {
   openLocal(target: {
     assetId?: string;
     relPath?: string;
-    mode: 'folder' | 'default' | 'blender' | 'godot' | 'vault' | 'source_project';
+    mode: 'folder' | 'default' | 'blender' | 'vault' | 'source_project';
   }): { ok: boolean; targetPath: string } {
     const settings = this.store.getSettings();
     const vaultDir = this.getVaultDir();
@@ -1438,7 +1762,7 @@ export class AssetVault {
     });
   }
 
-  async pickNativeDialog(kind: 'files' | 'folder', title?: string): Promise<string[]> {
-    return openNativeFileDialog(kind, title);
+  async pickNativeDialog(kind: 'files' | 'folder', title?: string, initialDir?: string): Promise<string[]> {
+    return openNativeFileDialog(kind, title, initialDir);
   }
 }

@@ -60,6 +60,30 @@ export interface AssetSpec {
   engineTarget?: string;
 }
 
+export type AssetRelationRole =
+  | 'ammo_projectile'
+  | 'muzzle_or_hit_vfx'
+  | 'sfx_audio'
+  | 'snap_module'
+  | 'variant_2d_3d'
+  | 'custom';
+
+export interface AssetRelation {
+  targetId: string;
+  role: AssetRelationRole;
+  note?: string;
+}
+
+export interface AssetSnapshotInfo {
+  id: string;
+  createdAt: string;
+  reason: string;
+  fileCount: number;
+  totalSize: number;
+  files: string[];
+  skippedLargeFiles?: string[];
+}
+
 export interface AssetMetaDisk {
   name?: string;
   slug?: string;
@@ -80,6 +104,7 @@ export interface AssetMetaDisk {
   fileRoles?: Record<string, DiskFileRole>;
   fileLabels?: Record<string, string>;
   spec?: AssetSpec;
+  relations?: AssetRelation[];
   sourceProjectPath?: string;
   comfyPrompt?: string;
   createdAt?: string;
@@ -109,6 +134,7 @@ export interface AssetItem {
   fileRolesOverride?: Record<string, FileRole>;
   fileLabels?: Record<string, string>;
   spec: AssetSpec;
+  relations: AssetRelation[];
   sourceProjectPath: string;
   comfyPrompt: string;
   folderPath: string;
@@ -125,6 +151,7 @@ export type FormatIssueCode =
   | 'non_ascii_folder_name'
   | 'quoted_or_stale_meta_keys'
   | 'misconfigured_preview_sprite'
+  | 'misconfigured_static_base_sprite'
   | 'unconfigured_pixel_strip'
   | 'suboptimal_showcase_default'
   | 'category_mismatch';
@@ -160,6 +187,27 @@ export interface AssetHealthReport {
   protectedFiles: string[];
 }
 
+export interface VaultHealthAssetSummary {
+  assetId: string;
+  name: string;
+  slug: string;
+  category: AssetCategory;
+  isStandardLayout: boolean;
+  hasNonAsciiFolder: boolean;
+  moveCount: number;
+  issues: AssetFormatIssue[];
+}
+
+export interface VaultHealthSummary {
+  totalAssets: number;
+  healthyAssets: number;
+  assetsWithIssues: number;
+  totalIssues: number;
+  totalMovesPlanned: number;
+  nonAsciiFolders: number;
+  items: VaultHealthAssetSummary[];
+}
+
 export interface VaultCustomControl {
   id: string;
   label: string;
@@ -182,7 +230,6 @@ export interface CustomTaxonomy {
 export interface VaultSettings {
   vaultDir: string;
   blenderPath: string;
-  godotPath: string;
   themeMode: 'auto' | 'dark' | 'light';
   customTaxonomy: CustomTaxonomy;
 }

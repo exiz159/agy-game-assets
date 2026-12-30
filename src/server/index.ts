@@ -14,6 +14,7 @@ import type {
   AppPayload,
   AssetCategory,
   AssetMetaDisk,
+  AssetRelation,
   CustomTaxonomy,
   FileRole,
   FormatIssueCode,
@@ -44,10 +45,26 @@ const ISSUE_CODE_ENUM = z.enum([
   'non_ascii_folder_name',
   'quoted_or_stale_meta_keys',
   'misconfigured_preview_sprite',
+  'misconfigured_static_base_sprite',
   'unconfigured_pixel_strip',
   'suboptimal_showcase_default',
   'category_mismatch',
 ]);
+
+const RELATION_ROLE_ENUM = z.enum([
+  'ammo_projectile',
+  'muzzle_or_hit_vfx',
+  'sfx_audio',
+  'snap_module',
+  'variant_2d_3d',
+  'custom',
+]);
+
+const RELATION_SCHEMA = z.object({
+  targetId: z.string(),
+  role: RELATION_ROLE_ENUM,
+  note: z.string().optional(),
+});
 
 const SPRITE_PATCH_SCHEMA = z.object({
   enabled: z.boolean().optional(),
@@ -126,7 +143,7 @@ const previewHttp = new LocalPreviewServer(vault);
 
 const server = new McpServer({
   name: 'game-assets',
-  version: '2.0.0',
+  version: '2.1.0',
 });
 
 // --- UI Resources ---
@@ -370,7 +387,10 @@ server.registerTool(
     if (!item) {
       return makeResult({ error: 'not_found' }, `未找到素材 ID：${args.asset_id}`);
     }
-    const markdown = formatAssetReferenceMarkdown([item]);
+    const lookup = new Map(
+      vault.list().map((a) => [a.id, { id: a.id, name: a.name, slug: a.slug, folderPath: a.folderPath }]),
+    );
+    const markdown = formatAssetReferenceMarkdown([item], lookup);
     return makeResult({ asset: item }, markdown);
   },
 );
@@ -397,6 +417,10 @@ server.registerTool(
       notes: z.string().optional().describe('制作说明（用了什么方法、提示词、参数、色板、以后怎么复用等）。'),
       palette: z.array(z.string()).optional().describe('可选：关键色板 Hex 列表。'),
       spec: SPEC_SCHEMA.optional().describe('可选：结构化美术/引擎技术规格（baseSize/perspective/facing/outline/anchors/engineTarget）。'),
+      relations: z
+        .array(RELATION_SCHEMA)
+        .optional()
+        .describe('可选：配套关联素材列表（如枪械关联弹药/特效/音效/2D↔3D同源版：{ targetId, role, note? }）。'),
       source_project_path: z.string().optional().describe('可选：关联的源开发工程目录路径。'),
       sprite_map: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional().describe('可选：单文件级序列帧配置映射（文件名 -> {enabled, cols, rows, fps}）。'),
       file_roles: z
@@ -443,6 +467,7 @@ server.registerTool(
         notes: args.notes,
         palette: args.palette,
         spec: args.spec,
+        relations: args.relations as AssetRelation[] | undefined,
         sourceProjectPath: args.source_project_path,
         spriteMap: args.sprite_map,
         fileRoles: args.file_roles,
@@ -481,6 +506,10 @@ server.registerTool(
       palette: z.array(z.string()).optional().describe('更新调色板 Hex 列表。'),
       favorite: z.boolean().optional().describe('设置或取消收藏。'),
       spec: SPEC_SCHEMA.optional().describe('增量合并更新技术规格字段。'),
+      relations: z
+        .array(RELATION_SCHEMA)
+        .optional()
+        .describe('可选：更新该素材的配套关联素材列表（{ targetId, role, note? }）。'),
       source_project_path: z.string().optional().describe('更新关联源开发工程目录路径。'),
       sprite_map: z.record(z.string(), SPRITE_PATCH_SCHEMA).optional().describe('增量合并更新单文件级序列帧配置。'),
       file_roles: z
@@ -527,6 +556,7 @@ server.registerTool(
     if (args.palette !== undefined) patch.palette = args.palette;
     if (args.favorite !== undefined) patch.favorite = args.favorite;
     if (args.spec !== undefined) patch.spec = args.spec;
+    if (args.relations !== undefined) patch.relations = args.relations as AssetRelation[];
     if (args.source_project_path !== undefined) patch.sourceProjectPath = args.source_project_path;
     if (args.sprite_map !== undefined) patch.spriteMap = args.sprite_map;
     if (args.file_roles !== undefined) patch.fileRoles = args.file_roles;
@@ -632,6 +662,10 @@ server.registerTool(
         .boolean()
         .optional()
         .describe('可选：当目标为 Godot 4 工程且素材配有序列帧 spriteMap 时，是否自动生成可直接挂载 AnimatedSprite2D 的 <slug>_frames.tres 资源（默认 false）。'),
+      include_related: z
+        .boolean()
+        .optional()
+        .describe('可选：设为 true 时连带导出该素材在 relations 中绑定的配套资产（如枪械配套弹药、特效与音效，默认 false）。'),
     },
   },
   async (args) => {
@@ -641,12 +675,53 @@ server.registerTool(
       includePreview: Boolean(args.include_preview),
       subfolderName: args.subfolder_name,
       generateGodotTres: Boolean(args.generate_godot_tres),
+      includeRelated: Boolean(args.include_related),
     });
     const genMsg = res.generatedFiles.length > 0 ? `，并自动生成 ${res.generatedFiles.join(', ')}` : '';
+    const relMsg =
+      res.exportedRelated && res.exportedRelated.length > 0
+        ? `；连带导出 ${res.exportedRelated.length} 项配套资产（${res.exportedRelated.map((r) => `${r.name} -> ${r.slug}`).join('、')}）`
+        : '';
     const warnMsg = res.warnings.length > 0 ? `\n注意：\n${res.warnings.map((w) => `- ${w}`).join('\n')}` : '';
     return makeResult(
       res,
-      `已导出 ${res.copiedFiles.length} 个引擎文件到 ${res.exportedDir}${res.isGodotProject ? '（已识别为 Godot 工程）' : ''}${genMsg}。${warnMsg}`,
+      `已导出 ${res.copiedFiles.length} 个引擎文件到 ${res.exportedDir}${res.isGodotProject ? '（已识别为 Godot 工程）' : ''}${genMsg}${relMsg}。${warnMsg}`,
+    );
+  },
+);
+
+server.registerTool(
+  'rollback_asset',
+  {
+    title: '查看或一键回退素材历史快照',
+    description:
+      '查看某个素材在写入/覆盖/源工程同步/目录整理前自动留存的历史快照（_versions/，最多保留最近 8 版），或将素材一键安全回退到指定历史版本（回退前也会自动为当前版本拍保护快照）。',
+    inputSchema: {
+      action: z.enum(['list', 'restore']).describe('list 查看快照列表；restore 回退至指定 version_id。'),
+      asset_id: z.string().describe('素材 ID 或 slug。'),
+      version_id: z.string().optional().describe('当 action 为 restore 时必填：要回退的目标快照 ID。'),
+    },
+  },
+  async (args) => {
+    if (args.action === 'list') {
+      const versions = vault.listAssetVersions(args.asset_id);
+      return makeResult(
+        { assetId: args.asset_id, count: versions.length, versions },
+        versions.length === 0
+          ? `素材「${args.asset_id}」暂无历史快照（后续覆盖、追加、同步或修复前会自动留存快照）。`
+          : `素材「${args.asset_id}」共有 ${versions.length} 个可回退历史快照：\n` +
+              versions
+                .map((v) => `- [${v.id}] ${v.createdAt} · ${v.reason}（${v.fileCount} 文件）`)
+                .join('\n'),
+      );
+    }
+    if (!args.version_id?.trim()) {
+      throw new Error('执行 restore 时必须提供 version_id');
+    }
+    const res = vault.rollbackAssetVersion(args.asset_id, args.version_id);
+    return makeResult(
+      res,
+      `已将素材「${res.asset.name}」安全回退到快照 ${res.restored.id}（${res.restored.reason}），回退前状态已自动备份至 ${res.safetyBackup?.id || '本地快照'}。`,
     );
   },
 );
@@ -654,14 +729,37 @@ server.registerTool(
 server.registerTool(
   'scan_vault',
   {
-    title: '扫描刷新素材库',
-    description: '重新扫描本地游戏素材库文件夹，发现用户手动放入的新文件或文件夹。',
+    title: '扫描刷新素材库（支持全库一键标准化与格式修复）',
+    description:
+      '重新扫描本地游戏素材库文件夹；可选传入 batch_repair_all: true 一键对全库所有旧素材批量执行标准目录归整（main/engine/gallery/source）与格式异常自动修复，无需逐个点击。',
+    inputSchema: {
+      batch_repair_all: z
+        .boolean()
+        .optional()
+        .describe('可选：设为 true 时一键扫描并修复全库所有素材的散乱目录与格式配置问题。'),
+      rename_folders_to_slug: z
+        .boolean()
+        .optional()
+        .describe('可选：配合 batch_repair_all 使用，设为 true 时一并将旧版中文/符号目录名重命名为干净英文 slug。'),
+    },
   },
-  async () => {
-    const assets = vault.scan(true);
+  async (args) => {
+    vault.scan(true);
+    if (args?.batch_repair_all) {
+      const batch = vault.batchRepairAllAssets({
+        normalizeLayout: true,
+        renameFolderToSlug: Boolean(args.rename_folders_to_slug),
+        fixFormatIssues: true,
+      });
+      return makeResult(
+        { vaultDir: vault.getVaultDir(), count: batch.summary.totalAssets, batch },
+        `已完成全库一键标准化与格式修复：共处理 ${batch.processedAssets} 项素材（归整 ${batch.totalMovedFiles} 个文件，重命名目录 ${batch.totalRenamedFolders} 个，修复格式项 ${batch.totalRepairedIssues} 处；当前健康素材 ${batch.summary.healthyAssets}/${batch.summary.totalAssets}）。`,
+      );
+    }
+    const summary = vault.diagnoseAllAssets();
     return makeResult(
-      { vaultDir: vault.getVaultDir(), count: assets.length },
-      `扫描完成：${vault.getVaultDir()} 当前共有 ${assets.length} 项素材。`,
+      { vaultDir: vault.getVaultDir(), count: summary.totalAssets, health: summary },
+      `扫描完成：${vault.getVaultDir()} 当前共有 ${summary.totalAssets} 项素材（其中 ${summary.assetsWithIssues} 项可标准化归整或修复格式）。`,
     );
   },
 );
@@ -721,6 +819,7 @@ server.registerTool(
       fileRoles: z.record(z.string(), DISK_FILE_ROLE_ENUM).optional(),
       fileLabels: z.record(z.string(), z.string()).optional(),
       spec: SPEC_SCHEMA.optional(),
+      relations: z.array(RELATION_SCHEMA).optional(),
       sourceProjectPath: z.string().optional(),
     },
     _meta: APP_ONLY_META,
@@ -730,6 +829,44 @@ server.registerTool(
     const asset = vault.updateAsset(id, patch as Partial<AssetMetaDisk>);
     const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ asset, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_diagnose_all_assets',
+  {
+    title: 'Diagnose Entire Vault Health',
+    description: 'App-only: scan all assets in the vault and return a summary of layout & format issues.',
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const summary = vault.diagnoseAllAssets();
+    return makeResult({ summary }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_batch_repair_assets',
+  {
+    title: 'One-Click Batch Normalize & Repair Vault Assets',
+    description: 'App-only: batch normalize layouts and fix format issues across all or selected assets in one click.',
+    inputSchema: {
+      assetIds: z.array(z.string()).optional(),
+      normalizeLayout: z.boolean().optional(),
+      renameFolderToSlug: z.boolean().optional(),
+      fixFormatIssues: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = vault.batchRepairAllAssets({
+      assetIds: args.assetIds,
+      normalizeLayout: args.normalizeLayout,
+      renameFolderToSlug: args.renameFolderToSlug,
+      fixFormatIssues: args.fixFormatIssues,
+    });
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ ...res, bootstrap }, 'ok');
   },
 );
 
@@ -921,10 +1058,44 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_list_versions',
+  {
+    title: 'List Asset Rollback Snapshots',
+    description: 'App-only: list automatic pre-write rollback snapshots stored in _versions/ for an asset.',
+    inputSchema: {
+      id: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const versions = vault.listAssetVersions(args.id);
+    return makeResult({ versions }, 'ok');
+  },
+);
+
+server.registerTool(
+  'app_rollback_version',
+  {
+    title: 'Rollback Asset To Historical Snapshot',
+    description: 'App-only: restore an asset folder to a selected _versions/ snapshot with safety backup.',
+    inputSchema: {
+      id: z.string(),
+      versionId: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = vault.rollbackAssetVersion(args.id, args.versionId);
+    const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
+    return makeResult({ ...res, bootstrap }, 'ok');
+  },
+);
+
+server.registerTool(
   'app_batch_update_assets',
   {
     title: 'Batch Organize Selected Assets',
-    description: 'App-only: batch assign, move, or remove collections, category, or tags for multiple assets at once.',
+    description: 'App-only: batch assign, move, or remove collections, category, tags, or companion relations for multiple assets at once.',
     inputSchema: {
       ids: z.array(z.string()).min(1),
       addCollection: z.string().optional(),
@@ -935,6 +1106,8 @@ server.registerTool(
       category: CATEGORY_ENUM.optional(),
       addUsageTag: z.string().optional(),
       addStyleTag: z.string().optional(),
+      addRelation: RELATION_SCHEMA.optional(),
+      removeRelationTargetId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -948,6 +1121,8 @@ server.registerTool(
       category: args.category,
       addUsageTag: args.addUsageTag,
       addStyleTag: args.addStyleTag,
+      addRelation: args.addRelation as AssetRelation | undefined,
+      removeRelationTargetId: args.removeRelationTargetId,
     });
     const bootstrap = vault.buildBootstrap(previewHttp.getBaseUrl(), { rescan: false });
     return makeResult({ updatedCount, bootstrap }, 'ok');
@@ -958,19 +1133,24 @@ server.registerTool(
   'app_export_to_project',
   {
     title: 'Export Asset To Game Project',
-    description: 'App-only: open a native folder picker (or use supplied targetDir) and copy engine-ready files into a game project.',
+    description: 'App-only: open a native folder picker (or use supplied targetDir) and copy engine-ready files (optionally with linked companion assets) into a game project.',
     inputSchema: {
       assetId: z.string(),
       targetDir: z.string().optional(),
       includePreview: z.boolean().optional(),
       generateGodotTres: z.boolean().optional(),
+      includeRelated: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
     let targetDir = (args.targetDir || '').trim();
     if (!targetDir) {
-      const picked = await vault.pickNativeDialog('folder', '选择要导出到的游戏工程目录（支持 Godot 工程根目录）');
+      const picked = await vault.pickNativeDialog(
+        'folder',
+        '选择要导出到的游戏工程目录（支持 Godot 工程根目录）',
+        path.dirname(vault.getVaultDir()),
+      );
       if (picked.length === 0) {
         return makeResult({ cancelled: true }, 'cancelled');
       }
@@ -981,6 +1161,7 @@ server.registerTool(
       targetDir,
       includePreview: Boolean(args.includePreview),
       generateGodotTres: Boolean(args.generateGodotTres),
+      includeRelated: Boolean(args.includeRelated),
     });
     return makeResult({ cancelled: false, ...res }, 'exported');
   },
@@ -1156,11 +1337,11 @@ server.registerTool(
   'app_open_local',
   {
     title: 'Open Local File Or App',
-    description: 'App-only: open asset file/folder/source project in Windows Explorer, default app, Blender, or Godot.',
+    description: 'App-only: open asset file/folder/source project in Windows Explorer, default app, or Blender.',
     inputSchema: {
       assetId: z.string().optional(),
       relPath: z.string().optional(),
-      mode: z.enum(['folder', 'default', 'blender', 'godot', 'vault', 'source_project']),
+      mode: z.enum(['folder', 'default', 'blender', 'vault', 'source_project']),
     },
     _meta: APP_ONLY_META,
   },
@@ -1174,11 +1355,10 @@ server.registerTool(
   'app_save_settings',
   {
     title: 'Save Vault Settings',
-    description: 'App-only: update vault directory, Blender/Godot paths, or theme preference.',
+    description: 'App-only: update vault directory, Blender path, or theme preference.',
     inputSchema: {
       vaultDir: z.string().optional(),
       blenderPath: z.string().optional(),
-      godotPath: z.string().optional(),
       themeMode: z.enum(['auto', 'dark', 'light']).optional(),
     },
     _meta: APP_ONLY_META,

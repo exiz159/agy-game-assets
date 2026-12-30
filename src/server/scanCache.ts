@@ -137,7 +137,7 @@ export function computeFolderSignature(folderPath: string, metaFilename = 'asset
     const entries = fs.readdirSync(folderPath, { withFileTypes: true });
     const parts: string[] = [`d:${Math.round(dirStat.mtimeMs)}`];
     for (const ent of entries) {
-      if (ent.name.startsWith('.')) continue;
+      if (ent.name.startsWith('.') || ent.name === '_versions') continue;
       const childPath = path.join(folderPath, ent.name);
       try {
         const st = fs.statSync(childPath);

@@ -125,7 +125,7 @@ export const AssetCard: React.FC<Props> = ({
     }
 
     if (previewBaseUrl) {
-      const url = buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile);
+      const url = buildPreviewHttpUrl(previewBaseUrl, asset.id, asset.previewFile, asset.updatedAt);
       setCachedThumb(cacheKey, url);
       setThumbSrc(url);
       return;

@@ -8,6 +8,7 @@ interface Props {
   totalAssetsCount: number;
   favCount: number;
   favOnly: boolean;
+  quickLens: 'all' | 'pixel_family' | 'related';
   category: AssetCategory | 'all';
   collectionFilter: string;
   usageFilters: string[];
@@ -20,6 +21,7 @@ interface Props {
   populatedGenreTags: string[];
   populatedSourceTools: string[];
   onSetFavOnly: React.Dispatch<React.SetStateAction<boolean>>;
+  onResetQuickLens: () => void;
   onSetCategory: React.Dispatch<React.SetStateAction<AssetCategory | 'all'>>;
   onSetCollectionFilter: React.Dispatch<React.SetStateAction<string>>;
   onToggleUsage: (tag: string) => void;
@@ -34,6 +36,7 @@ export const CompactFilterBar: React.FC<Props> = ({
   totalAssetsCount,
   favCount,
   favOnly,
+  quickLens,
   category,
   collectionFilter,
   usageFilters,
@@ -46,6 +49,7 @@ export const CompactFilterBar: React.FC<Props> = ({
   populatedGenreTags,
   populatedSourceTools,
   onSetFavOnly,
+  onResetQuickLens,
   onSetCategory,
   onSetCollectionFilter,
   onToggleUsage,
@@ -63,11 +67,12 @@ export const CompactFilterBar: React.FC<Props> = ({
       <div className="pill-scroll">
         <button
           type="button"
-          className={`tag-chip ${category === 'all' && !collectionFilter && !favOnly ? 'active' : ''}`}
+          className={`tag-chip ${category === 'all' && !collectionFilter && !favOnly && quickLens === 'all' ? 'active' : ''}`}
           onClick={() => {
             onSetCategory('all');
             onSetCollectionFilter('');
             onSetFavOnly(false);
+            onResetQuickLens();
           }}
         >
           全部 ({totalAssetsCount})

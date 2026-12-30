@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Box,
+  Camera,
   Copy,
   ExternalLink,
   FolderOpen,
@@ -20,8 +21,9 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { App } from '@modelcontextprotocol/ext-apps';
+import { injectVaultHtmlBridge } from '../../shared/htmlPreviewBridge.js';
 import { getSemanticFileLabel } from '../../shared/semanticLabels.js';
-import type { AssetFileInfo, AssetItem, VaultCustomControl } from '../../shared/types.js';
+import type { AssetFileInfo, AssetItem, VaultBootstrap, VaultCustomControl } from '../../shared/types.js';
 import { buildPreviewHttpUrl, callAppTool, copyTextReliably } from '../bridge.js';
 
 interface Props {
@@ -34,7 +36,8 @@ interface Props {
   fullscreen?: boolean;
   onExpand?: () => void;
   onGenerateBlendPreview: (blendRelPath: string) => Promise<void>;
-  onOpenLocal: (mode: 'folder' | 'default' | 'blender' | 'godot', relPath?: string) => void;
+  onOpenLocal: (mode: 'folder' | 'default' | 'blender', relPath?: string) => void;
+  onBootstrapUpdated?: (bootstrap: VaultBootstrap, selectAssetId?: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -44,51 +47,6 @@ const HTML_MAX_ZOOM = 5;
 function clampSnapZoom(raw: number): number {
   const clamped = Math.max(HTML_MIN_ZOOM, Math.min(HTML_MAX_ZOOM, Number(raw.toFixed(2))));
   return Math.abs(clamped - 1) <= 0.03 ? 1 : clamped;
-}
-
-const SRCDOC_WHEEL_BRIDGE = `<script data-vault-wheel-bridge="1">
-(function(){
-  if (window.__vaultWheelBridge) return;
-  window.__vaultWheelBridge = true;
-  var controlHandler = null;
-  window.VaultControls = {
-    register: function(controls, onChange) {
-      controlHandler = typeof onChange === 'function' ? onChange : null;
-      try {
-        window.parent.postMessage({ type: 'vault:register-controls', controls: controls || [] }, '*');
-      } catch (_) {}
-    }
-  };
-  window.addEventListener('message', function(ev) {
-    if (ev && ev.data && ev.data.type === 'vault:control-change' && controlHandler) {
-      try { controlHandler(ev.data.id, ev.data.value); } catch (_) {}
-    }
-  });
-  window.addEventListener('wheel', function(e){
-    var el = e.target;
-    while (el && el !== document.body && el !== document.documentElement) {
-      if (el instanceof Element) {
-        var cs = window.getComputedStyle(el);
-        var oy = cs.overflowY;
-        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 4 && !e.ctrlKey) {
-          return;
-        }
-      }
-      el = el.parentElement;
-    }
-    e.preventDefault();
-    try {
-      window.parent.postMessage({ type: 'vault:iframe-wheel', deltaY: e.deltaY, ctrlKey: !!e.ctrlKey }, '*');
-    } catch (_) {}
-  }, { passive: false, capture: true });
-})();
-</script>`;
-
-function injectSrcDocWheelBridge(html: string): string {
-  if (!html || html.includes('data-vault-wheel-bridge="1"')) return html;
-  if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${SRCDOC_WHEEL_BRIDGE}\n</body>`);
-  if (/<\/html>/i.test(html)) return html.replace(/<\/html>/i, `${SRCDOC_WHEEL_BRIDGE}\n</html>`);
-  return `${html}\n${SRCDOC_WHEEL_BRIDGE}`;
 }
 
 export const MediaAndVfxViewer: React.FC<Props> = ({
@@ -102,6 +60,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   onExpand,
   onGenerateBlendPreview,
   onOpenLocal,
+  onBootstrapUpdated,
   onToast,
 }) => {
   const [mediaUrl, setMediaUrl] = useState('');
@@ -131,7 +90,14 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
   const stageOverlayRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const videoStageRef = useRef<HTMLDivElement>(null);
+  const videoElRef = useRef<HTMLVideoElement>(null);
   const codeBoxRef = useRef<HTMLPreElement>(null);
+  const [capturingVideoCover, setCapturingVideoCover] = useState(false);
+  const [capturingHtmlCover, setCapturingHtmlCover] = useState(false);
+  const pendingHtmlCoverRef = useRef<{
+    reqId: string;
+    resolve: (res: { base64?: string; error?: string }) => void;
+  } | null>(null);
   const dragRef = useRef({ active: false, startX: 0, startY: 0, origX: 0, origY: 0 });
 
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -170,7 +136,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
             asText: true,
           });
           if (!cancelled && res.text) {
-            setHtmlDoc(injectSrcDocWheelBridge(res.text));
+            setHtmlDoc(injectVaultHtmlBridge(res.text));
             if (!url) setUseSrcDoc(true);
           }
         } catch {
@@ -254,6 +220,17 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
       if (!e.data || !iframeRef.current || e.source !== iframeRef.current.contentWindow) return;
       if (e.data.type === 'vault:register-controls' && Array.isArray(e.data.controls)) {
         setCustomControls(e.data.controls as VaultCustomControl[]);
+        return;
+      }
+      if (e.data.type === 'vault:cover-captured') {
+        const pending = pendingHtmlCoverRef.current;
+        if (pending && (!e.data.reqId || e.data.reqId === pending.reqId)) {
+          pendingHtmlCoverRef.current = null;
+          pending.resolve({
+            base64: typeof e.data.base64 === 'string' ? e.data.base64 : undefined,
+            error: typeof e.data.error === 'string' ? e.data.error : undefined,
+          });
+        }
         return;
       }
       if (e.data.type === 'vault:native-zoom-ready') {
@@ -422,6 +399,64 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
 
     const showPanCapture = !nativeHtmlZoom && panMode && stageZoom > 1;
 
+    const handleCaptureHtmlCover = async () => {
+      const win = iframeRef.current?.contentWindow;
+      if (!win || capturingHtmlCover) return;
+      setCapturingHtmlCover(true);
+      try {
+        const reqId = `cover_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const captured = await new Promise<{ base64?: string; error?: string }>((resolve) => {
+          const timer = window.setTimeout(() => {
+            if (pendingHtmlCoverRef.current?.reqId === reqId) {
+              pendingHtmlCoverRef.current = null;
+              resolve({ error: '页面截图超时，请确认交互页已加载完成并包含画布' });
+            }
+          }, 3500);
+          pendingHtmlCoverRef.current = {
+            reqId,
+            resolve: (res) => {
+              window.clearTimeout(timer);
+              resolve(res);
+            },
+          };
+          try {
+            win.postMessage({ type: 'vault:capture-cover', reqId }, '*');
+          } catch {
+            window.clearTimeout(timer);
+            pendingHtmlCoverRef.current = null;
+            resolve({ error: '无法向预览页发送截图指令' });
+          }
+        });
+
+        if (!captured.base64) {
+          onToast(captured.error || '未能捕获交互页画面');
+          return;
+        }
+        const coverRel =
+          asset.isLooseFile ||
+          asset.files.some((f) => f.relPath.startsWith('gallery/') || f.relPath.startsWith('main/'))
+            ? 'gallery/cover.png'
+            : 'cover.png';
+        const res = await callAppTool<{ asset: AssetItem; bootstrap: VaultBootstrap }>(
+          app,
+          'app_write_asset_files',
+          {
+            id: asset.id,
+            files: [{ relPath: coverRel, base64: captured.base64 }],
+            setPreviewFile: coverRel,
+          },
+        );
+        if (res.bootstrap && onBootstrapUpdated) {
+          onBootstrapUpdated(res.bootstrap, res.asset?.id);
+        }
+        onToast('已将当前交互预览画面设为素材封面（卡片缩略图已刷新）');
+      } catch (e) {
+        onToast(e instanceof Error ? e.message : '保存封面失败');
+      } finally {
+        setCapturingHtmlCover(false);
+      }
+    };
+
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
         <div className={`preview-stage-surface bg-dark ${isPixelLikeHtml && stageZoom > 1 ? 'pixelated' : ''}`}>
@@ -480,11 +515,24 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
             </div>
           )}
 
-          {!fullscreen && onExpand && (
-            <button type="button" className="stage-expand-btn" onClick={onExpand}>
-              <Maximize2 size={12} /> 放大预览
-            </button>
-          )}
+          <div className="stage-top-actions" onPointerDown={(e) => e.stopPropagation()}>
+            {(mediaUrl || htmlDoc) && (
+              <button
+                type="button"
+                className="stage-top-btn"
+                disabled={capturingHtmlCover}
+                onClick={() => void handleCaptureHtmlCover()}
+                title="截取当前交互画布实时画面保存为素材卡片封面"
+              >
+                <Camera size={12} /> {capturingHtmlCover ? '截图中' : '设封面'}
+              </button>
+            )}
+            {!fullscreen && onExpand && (
+              <button type="button" className="stage-top-btn" onClick={onExpand}>
+                <Maximize2 size={12} /> 放大预览
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Standard Custom Parameter Bridge (`vault:register-controls`) */}
@@ -588,15 +636,15 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           </div>
         )}
 
-        <div className="stage-toolbar">
-          <div className="stage-group">
+        <div className="stage-toolbar stage-toolbar-nowrap">
+          <div className="stage-scroll-row">
             {customControls.length > 0 && (
               <button
                 type="button"
                 className={`btn btn-sm ${showCustomControls ? 'btn-primary' : ''}`}
                 onClick={() => setShowCustomControls((v) => !v)}
               >
-                <Sliders size={11.5} /> 参数({customControls.length})
+                <Sliders size={11} /> 参数({customControls.length})
               </button>
             )}
             <button
@@ -605,14 +653,13 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
               onClick={() => applyStageZoom(stageZoom / 1.25)}
               title="缩小画布（<100% 自动扩展虚拟视野，适合工具栏较多的网页）"
             >
-              <ZoomOut size={12} />
+              <ZoomOut size={11.5} />
             </button>
             <button
               type="button"
               className="btn btn-sm"
               onClick={resetStageView}
               title="点击恢复 100% 原始视野"
-              style={{ minWidth: 46 }}
             >
               {Math.round(stageZoom * 100)}%
             </button>
@@ -622,7 +669,7 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
               onClick={() => applyStageZoom(stageZoom * 1.25)}
               title="放大预览画布（所有交互 HTML 均支持）"
             >
-              <ZoomIn size={12} />
+              <ZoomIn size={11.5} />
             </button>
             {!nativeHtmlZoom && (
               <button
@@ -641,18 +688,15 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
                 onClick={() => setPanMode((v) => !v)}
                 title={panMode ? '当前为拖拽平移模式，点击切回点击页面内按钮' : '当前为页面交互模式，点击开启拖拽平移'}
               >
-                {panMode ? <Hand size={11.5} /> : <MousePointerClick size={11.5} />}
+                {panMode ? <Hand size={11} /> : <MousePointerClick size={11} />}
                 {panMode ? '平移中' : '点选页内'}
               </button>
             )}
             {(stageZoom !== 1 || stagePan.x !== 0 || stagePan.y !== 0) && (
               <button type="button" className="btn btn-sm" onClick={resetStageView} title="重置缩放与位置">
-                <RotateCcw size={11.5} />
+                <RotateCcw size={11} />
               </button>
             )}
-          </div>
-
-          <div className="stage-group">
             {htmlDoc && mediaUrl && (
               <button
                 type="button"
@@ -664,10 +708,10 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
               </button>
             )}
             <button type="button" className="btn btn-sm" onClick={() => setIframeKey((k) => k + 1)} title="重新加载预览">
-              <RefreshCw size={12} />
+              <RefreshCw size={11.5} />
             </button>
             <button type="button" className="btn btn-sm" onClick={() => onOpenLocal('default', activeFile.relPath)}>
-              <ExternalLink size={12} /> 浏览器
+              <ExternalLink size={11.5} /> 浏览器
             </button>
           </div>
         </div>
@@ -689,6 +733,46 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
       }
     };
 
+    const handleCaptureVideoCover = async () => {
+      const video = videoElRef.current;
+      if (!video || !video.videoWidth || !video.videoHeight || capturingVideoCover) {
+        onToast('视频帧尚未就绪，请稍后再试');
+        return;
+      }
+      setCapturingVideoCover(true);
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('无法创建视频截帧画布');
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const base64 = canvas.toDataURL('image/png').split(',')[1] || '';
+        if (!base64) throw new Error('视频截帧失败');
+        const coverRel =
+          asset.isLooseFile || asset.files.some((f) => f.relPath.startsWith('gallery/') || f.relPath.startsWith('main/'))
+            ? 'gallery/cover.png'
+            : 'cover.png';
+        const res = await callAppTool<{ asset: AssetItem; bootstrap: VaultBootstrap }>(
+          app,
+          'app_write_asset_files',
+          {
+            id: asset.id,
+            files: [{ relPath: coverRel, base64 }],
+            setPreviewFile: coverRel,
+          },
+        );
+        if (res.bootstrap && onBootstrapUpdated) {
+          onBootstrapUpdated(res.bootstrap, res.asset?.id);
+        }
+        onToast('已截取当前视频帧设为素材封面');
+      } catch (e) {
+        onToast(e instanceof Error ? e.message : '截取视频封面失败');
+      } finally {
+        setCapturingVideoCover(false);
+      }
+    };
+
     return (
       <div className={`preview-stage-card ${fullscreen ? 'fullscreen' : ''}`}>
         <div
@@ -702,7 +786,9 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
         >
           {mediaUrl ? (
             <video
+              ref={videoElRef}
               src={mediaUrl}
+              crossOrigin="anonymous"
               controls
               loop
               autoPlay
@@ -721,11 +807,24 @@ export const MediaAndVfxViewer: React.FC<Props> = ({
           ) : (
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>载入视频预览中...</span>
           )}
-          {!fullscreen && onExpand && (
-            <button type="button" className="stage-expand-btn" onClick={onExpand}>
-              <Maximize2 size={12} /> 放大预览
-            </button>
-          )}
+          <div className="stage-top-actions" onPointerDown={(e) => e.stopPropagation()}>
+            {mediaUrl && (
+              <button
+                type="button"
+                className="stage-top-btn"
+                disabled={capturingVideoCover}
+                onClick={() => void handleCaptureVideoCover()}
+                title="截取当前视频画面设为素材卡片封面"
+              >
+                <Camera size={12} /> {capturingVideoCover ? '截帧中' : '设封面'}
+              </button>
+            )}
+            {!fullscreen && onExpand && (
+              <button type="button" className="stage-top-btn" onClick={onExpand}>
+                <Maximize2 size={12} /> 放大预览
+              </button>
+            )}
+          </div>
         </div>
         <div className="stage-toolbar">
           <div className="stage-group">

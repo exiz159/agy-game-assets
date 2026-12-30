@@ -12,7 +12,28 @@ import type {
 } from '../shared/types.js';
 import { isPrimaryStageRole } from '../shared/taxonomy.js';
 
-export const IGNORED_DIRS = new Set(['_trash', '.git', 'node_modules', '.godot', '__pycache__', '.vscode']);
+export const IGNORED_DIRS = new Set([
+  '_trash',
+  '_versions',
+  '.git',
+  'node_modules',
+  '.godot',
+  '__pycache__',
+  '.vscode',
+]);
+
+/**
+ * Parses explicit pixel/frame dimensions like "112x44", "64×32", or "112x44px" from `spec.baseSize`.
+ */
+export function parseSpecBaseSize(baseSize?: string): { width: number; height: number } | null {
+  if (!baseSize?.trim()) return null;
+  const m = /(\d{2,4})\s*[x×X*]\s*(\d{2,4})/.exec(baseSize);
+  if (!m) return null;
+  const width = parseInt(m[1], 10);
+  const height = parseInt(m[2], 10);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  return { width, height };
+}
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov']);
@@ -499,9 +520,11 @@ export function buildPerFileSpriteMap(
   category: AssetCategory,
   legacySprite: SpriteConfig,
   rawMap?: Record<string, Partial<SpriteConfig>>,
+  spec?: AssetSpec,
 ): Record<string, SpriteConfig> {
   const out: Record<string, SpriteConfig> = {};
   const isPixelLike = category === 'pixel' || category === 'vfx';
+  const baseDims = parseSpecBaseSize(spec?.baseSize);
 
   for (const f of files) {
     if (f.kind !== 'image') continue;
@@ -519,7 +542,20 @@ export function buildPerFileSpriteMap(
       continue;
     }
 
-    if (f.ext === '.gif' || f.role !== 'deliverable' || is3dPreviewPoster || COVER_OR_STATIC_RE.test(f.name)) {
+    const matchesStaticBaseSize = Boolean(
+      baseDims &&
+        f.width === baseDims.width &&
+        f.height === baseDims.height &&
+        !/(?:^|[_-])(\d{1,2})f(?:[_.-]|$)/i.test(f.name),
+    );
+
+    if (
+      f.ext === '.gif' ||
+      f.role !== 'deliverable' ||
+      is3dPreviewPoster ||
+      COVER_OR_STATIC_RE.test(f.name) ||
+      matchesStaticBaseSize
+    ) {
       out[f.relPath] = defaultSpriteConfig(
         {
           ...legacySprite,
@@ -661,7 +697,7 @@ export function inferDefaults(
 
   const isPixelLike = category === 'pixel' || category === 'vfx';
   const sprite = defaultSpriteConfig(existingMeta.sprite, isPixelLike);
-  const spriteMap = buildPerFileSpriteMap(files, category, sprite, existingMeta.spriteMap);
+  const spriteMap = buildPerFileSpriteMap(files, category, sprite, existingMeta.spriteMap, existingMeta.spec);
 
   const collections = Array.isArray(existingMeta.collections)
     ? Array.from(new Set(existingMeta.collections.map((c) => c.trim()).filter(Boolean)))

@@ -1,4 +1,4 @@
-import type { AssetCategory, FileRole } from './types.js';
+import type { AssetCategory, AssetItem, AssetRelationRole, FileRole } from './types.js';
 
 export interface CategoryDef {
   id: AssetCategory;
@@ -134,6 +134,44 @@ export function isPrimaryStageRole(role: FileRole): boolean {
 
 export function isEngineExportRole(role: FileRole): boolean {
   return role === 'deliverable' || role === 'engine';
+}
+
+export const RELATION_ROLES_ORDER: AssetRelationRole[] = [
+  'ammo_projectile',
+  'muzzle_or_hit_vfx',
+  'sfx_audio',
+  'snap_module',
+  'variant_2d_3d',
+  'custom',
+];
+
+export const RELATION_ROLE_LABELS: Record<AssetRelationRole, string> = {
+  ammo_projectile: '配套弹药 / 投射物',
+  muzzle_or_hit_vfx: '开火 / 命中特效',
+  sfx_audio: '配套音效',
+  snap_module: '可拼接模块 / 建筑部件',
+  variant_2d_3d: '2D ↔ 3D 同源版本',
+  custom: '自定义配套关联',
+};
+
+export const RELATION_ROLE_SHORT_LABELS: Record<AssetRelationRole, string> = {
+  ammo_projectile: '弹药',
+  muzzle_or_hit_vfx: '特效',
+  sfx_audio: '音效',
+  snap_module: '拼接件',
+  variant_2d_3d: '2D/3D同源',
+  custom: '配套',
+};
+
+/**
+ * Cross-dimensional pixel-art check: matches both 2D `pixel` category AND 3D pixel/voxel models
+ * so users can browse all pixel-art styled assets in one unified view without breaking technical categories.
+ */
+export function isPixelArtStyleAsset(asset: Pick<AssetItem, 'category' | 'styleTags' | 'name' | 'slug'>): boolean {
+  if (asset.category === 'pixel') return true;
+  if (asset.styleTags.some((t) => /像素|体素|pixel|voxel/i.test(t))) return true;
+  if (/像素|体素|pixel|voxel/i.test(`${asset.name} ${asset.slug}`)) return true;
+  return false;
 }
 
 export function getCategoryLabel(cat: AssetCategory): string {
